@@ -93,7 +93,8 @@ int bayer_channel(int x, int y) {
     return (x&1)==0 ? 1 : 2;
 }
 // Bilinear demosaic of an RGGB mosaic (DN domain). Borders replicate the edge sample.
-std::vector<std::array<double,3>> demosaic_bilinear(const std::vector<uint16_t>& m, int w, int h) {
+template<typename T>
+std::vector<std::array<double,3>> demosaic_bilinear(const std::vector<T>& m, int w, int h) {
     auto at=[&](int x,int y)->double{
         x=std::min(std::max(x,0),w-1); y=std::min(std::max(y,0),h-1);
         return m[(size_t)y*w+x];
@@ -234,7 +235,7 @@ int main(int argc, char** argv) {
     int width=1920, height=0; // height defaults to --rows when unset
     double scene=1.0, eps=4e7, full_well=10000, read_noise=5, dark_eps=0, black_dn=0;
     int bits=12; unsigned seed=42; bool poisson_shot=false;
-    bool bayer=false, demosaic=false; std::string illuminant="blackbody", wb_mode="none";
+    bool bayer=false, demosaic=false, linear=false; std::string illuminant="blackbody", wb_mode="none";
     double wb_r=1, wb_g=1, wb_b=1;
     double illum_temp=6500, illum_mono=550, photons_per_sec=1e8, spec_step=5.0;
     for (int i=1;i<argc;++i) {
@@ -245,6 +246,7 @@ int main(int argc, char** argv) {
         if (!std::strcmp(argv[i],"--fpn-sweep")) {fpn_sweep=true;continue;}
         if (!std::strcmp(argv[i],"--banding")) {banding=true;continue;}
         if (!std::strcmp(argv[i],"--demosaic")) {demosaic=true;continue;}
+        if (!std::strcmp(argv[i],"--linear")) {linear=true;continue;}
         if (!std::strcmp(argv[i],"--wb")) {
             if (i+1>=argc) throw std::runtime_error("missing --wb value");
             const char* val=argv[++i];
@@ -318,6 +320,7 @@ int main(int argc, char** argv) {
     if (illum_temp<=0 || photons_per_sec<0 || spec_step<0.5 || spec_step>50) throw std::runtime_error("invalid illuminant parameter");
     if (wb_r<0||wb_g<0||wb_b<0) throw std::runtime_error("invalid wb gain");
     if (demosaic && !bayer) throw std::runtime_error("--demosaic requires --color-model bayer");
+    if (linear && !demosaic) throw std::runtime_error("--linear requires --demosaic");
     Sensor sensor{eps, full_well, read_noise, bits};
     sensor.poisson_shot = poisson_shot;
     sensor.dark_e_per_sec = dark_eps;
@@ -482,6 +485,45 @@ int main(int argc, char** argv) {
         }
         sensor_ok = sensor_ok && dem_ok;
         std::printf("demosaic_ok=%d\n",(int)dem_ok);
+        // Linear-domain pipeline: subtract pedestal, demosaic/WB on electrons, requantise.
+        // With black=256 DN the DN-domain gray-world gains are biased toward 1 by the
+        // common pedestal; the electron-domain gains must recover the ideal ones.
+        bool lin_ok=true;
+        {
+            const int w=16,h=16;
+            Sensor ls{4e7,10000,5,12}; ls.black_level_dn=256;
+            const double scene_e[3]={2000,1000,500};
+            std::vector<uint16_t> mosdn((size_t)w*h);
+            for(int y=0;y<h;++y) for(int x=0;x<w;++x) mosdn[(size_t)y*w+x]=ls.quantize(scene_e[bayer_channel(x,y)]);
+            double g=ls.dn_per_e();
+            std::vector<double> em((size_t)w*h);
+            for(size_t i=0;i<em.size();++i) em[i]=(mosdn[i]-ls.black_level_dn)/g;
+            auto ergb=demosaic_bilinear(em,w,h);
+            auto drgb=demosaic_bilinear(mosdn,w,h);
+            // interior: electrons recovered to within half a quantisation step
+            for(int y=1;y<h-1;++y) for(int x=1;x<w-1;++x){
+                auto& p=ergb[(size_t)y*w+x];
+                lin_ok = lin_ok && std::abs(p[0]-2000)<ls.step_e()/2+1e-9 && std::abs(p[1]-1000)<ls.step_e()/2+1e-9 && std::abs(p[2]-500)<ls.step_e()/2+1e-9;
+            }
+            std::vector<std::array<double,3>> din, ein;
+            for(int y=1;y<h-1;++y) for(int x=1;x<w-1;++x){ din.push_back(drgb[(size_t)y*w+x]); ein.push_back(ergb[(size_t)y*w+x]); }
+            auto lgains=wb_auto_gains(ein);
+            double ideal[3]={(3500.0/3)/2000,(3500.0/3)/1000,(3500.0/3)/500};
+            lin_ok = lin_ok && std::abs(lgains[2]-ideal[2])/ideal[2]<0.02;
+            auto dgains=wb_auto_gains(din);
+            lin_ok = lin_ok && std::abs(dgains[2]-ideal[2])/ideal[2]>0.20; // DN-domain B gain badly biased by pedestal
+            apply_wb(ergb,lgains,ls.full_well_e);
+            for(int y=1;y<h-1;++y) for(int x=1;x<w-1;++x){
+                auto& p=ergb[(size_t)y*w+x];
+                for(int c=0;c<3;++c){
+                    double back=(ls.quantize(p[c])-ls.black_level_dn)/g;
+                    lin_ok = lin_ok && std::abs(back-3500.0/3)<5.0;
+                }
+            }
+            std::printf("linear gains=%.9g,%.9g,%.9g dn_gains=%.9g,%.9g,%.9g idealB=%.9g\n",lgains[0],lgains[1],lgains[2],dgains[0],dgains[1],dgains[2],ideal[2]);
+        }
+        sensor_ok = sensor_ok && lin_ok;
+        std::printf("linear_ok=%d\n",(int)lin_ok);
         return (worst<.001 && periodic<1e-10 && constant<1e-10 && filtered<1e-10 && filtered_ref<1e-5 && sensor_ok)?0:1;
     }
     if (bench) {
@@ -616,7 +658,25 @@ int main(int argc, char** argv) {
                 ch_cnt[0]?ch_sum[0]/ch_cnt[0]:0,ch_cnt[1]?ch_sum[1]/ch_cnt[1]:0,ch_cnt[2]?ch_sum[2]/ch_cnt[2]:0,
                 ch_cnt[0]?100.0*ch_sat[0]/ch_cnt[0]:0,ch_cnt[1]?100.0*ch_sat[1]/ch_cnt[1]:0,ch_cnt[2]?100.0*ch_sat[2]/ch_cnt[2]:0);
         std::vector<uint16_t> rgb16;
-        if (demosaic) {
+        if (demosaic && linear) {
+            // Linear domain: DN -> electrons (pedestal subtracted) -> demosaic/WB -> requantise
+            // with the same pedestal. Gains are computed on electron means, so a nonzero
+            // black level does not bias them toward 1.
+            double gg=sensor.dn_per_e();
+            std::vector<double> em(img.size());
+            for(size_t i=0;i<img.size();++i) em[i]=(img[i]-sensor.black_level_dn)/gg;
+            auto rgb=demosaic_bilinear(em,width,h);
+            std::array<double,3> gains{wb_r,wb_g,wb_b};
+            if (wb_mode=="auto") gains=wb_auto_gains(rgb);
+            apply_wb(rgb,gains,sensor.full_well_e);
+            rgb16.resize(rgb.size()*3);
+            double post[3]={0,0,0};
+            for(size_t i=0;i<rgb.size();++i) for(int c=0;c<3;++c){
+                rgb16[i*3+c]=sensor.quantize(rgb[i][c]); post[c]+=rgb16[i*3+c];
+            }
+            std::fprintf(stderr,"demosaic=bilinear linear=1 wb=%s gains=%.9g,%.9g,%.9g mean_rgb_after_dn=%.3f,%.3f,%.3f\n",
+                wb_mode.c_str(),gains[0],gains[1],gains[2],post[0]/rgb.size(),post[1]/rgb.size(),post[2]/rgb.size());
+        } else if (demosaic) {
             auto rgb=demosaic_bilinear(img,width,h);
             std::array<double,3> gains{wb_r,wb_g,wb_b};
             if (wb_mode=="auto") gains=wb_auto_gains(rgb);
