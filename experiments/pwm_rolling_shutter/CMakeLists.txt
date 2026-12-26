@@ -1,0 +1,6 @@
+cmake_minimum_required(VERSION 3.16)
+project(camera_pwm LANGUAGES CXX)
+add_executable(camera_pwm pwm.cpp)
+target_compile_features(camera_pwm PRIVATE cxx_std_17)
+enable_testing()
+add_test(NAME camera_pwm_validation COMMAND camera_pwm --test)
