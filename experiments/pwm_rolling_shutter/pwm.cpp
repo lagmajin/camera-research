@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <complex>
 #include <cstdint>
 #include <random>
 #include <stdexcept>
@@ -47,6 +48,49 @@ struct PWM {
         return (filtered_prefix(start + exposure, tau) - filtered_prefix(start, tau)) / exposure;
     }
 };
+// Row-domain spectrum: the exposure-mean waveform is periodic in time with the PWM
+// period; sampling it once per row (interval row_dt) aliases f to cycles/row in [0, 1/2].
+double alias_cycles_per_row(double f, double row_dt) {
+    double nu = f * row_dt;              // cycles per row before folding
+    nu -= std::floor(nu);
+    return nu > 0.5 ? 1.0 - nu : nu;     // fold about Nyquist (0.5 cycles/row)
+}
+std::vector<double> row_signal(const PWM& p, double tau, double frame, double row_dt, double exposure, int n) {
+    std::vector<double> v(n);
+    for(int i=0;i<n;++i){
+        double t=frame+i*row_dt;
+        v[i]= tau>0 ? p.filtered_mean(t,exposure,tau) : p.mean(t,exposure);
+    }
+    return v;
+}
+// Iterative radix-2 FFT (n must be a power of two), offline analysis only.
+std::vector<std::complex<double>> fft(std::vector<std::complex<double>> a) {
+    int n=(int)a.size();
+    for(int i=1,j=0;i<n;++i){
+        int bit=n>>1;
+        for(; j&bit; bit>>=1) j^=bit;
+        j^=bit;
+        if(i<j) std::swap(a[i],a[j]);
+    }
+    const double pi=std::acos(-1.0);
+    for(int len=2;len<=n;len<<=1){
+        double ang=-2*pi/len;
+        std::complex<double> wlen(std::cos(ang),std::sin(ang));
+        for(int i=0;i<n;i+=len){
+            std::complex<double> w(1,0);
+            for(int j=0;j<len/2;++j){
+                auto u=a[i+j], v=a[i+j+len/2]*w;
+                a[i+j]=u+v; a[i+j+len/2]=u-v; w*=wlen;
+            }
+        }
+    }
+    return a;
+}
+int dominant_bin(const std::vector<std::complex<double>>& X) { // excludes DC and Nyquist
+    int n=(int)X.size(), best=1; double ba=-1;
+    for(int k=1;k<n/2;++k){ double a=std::abs(X[k]); if(a>ba){ba=a;best=k;} }
+    return best;
+}
 // Mono sensor chain: light+dark charge -> noise -> saturation -> ADC (with black pedestal) -> DN.
 // No CFA, optics or colour.
 struct Sensor {
@@ -137,7 +181,7 @@ int main(int argc, char** argv) {
  try {
     double f=1000, duty=.3, phase=0, row=20e-6, exposure=250e-6, tau=0, frame=0;
     int rows=1080, samples=4096;
-    bool test=false, bench=false, ptc=false, dark_sweep=false, fpn_sweep=false;
+    bool test=false, bench=false, ptc=false, dark_sweep=false, fpn_sweep=false, banding=false;
     int ptc_samples=20000, fpn_side=128, fpn_frames=16;
     double prnu=0, dsnu_e=0;
     // Image/sensor mode (opt-in; default CSV-to-stdout behaviour is unchanged).
@@ -151,6 +195,7 @@ int main(int argc, char** argv) {
         if (!std::strcmp(argv[i],"--ptc")) {ptc=true;continue;}
         if (!std::strcmp(argv[i],"--dark-sweep")) {dark_sweep=true;continue;}
         if (!std::strcmp(argv[i],"--fpn-sweep")) {fpn_sweep=true;continue;}
+        if (!std::strcmp(argv[i],"--banding")) {banding=true;continue;}
         if (!std::strcmp(argv[i],"--shot")) {
             if (i+1>=argc) throw std::runtime_error("missing --shot value");
             if (!std::strcmp(argv[++i],"gaussian")) poisson_shot=false;
@@ -271,6 +316,31 @@ int main(int argc, char** argv) {
             && std::abs(fst.mean_e-5000)<25;
         sensor_ok = sensor_ok && fpn_ok;
         std::printf("fpn mean_e=%.6g temporal_var=%.6g fpn_var=%.6g expected_fpn=%.6g ok=%d\n",fst.mean_e,fst.temporal_var_e,fst.fpn_var_e,fpn_expected,(int)fpn_ok);
+        // Banding spectrum: FFT machinery on a synthetic tone, alias folding in closed
+        // form, and the PWM row signal whose fundamental must land on the predicted bin.
+        bool band_ok=true;
+        {
+            const int n=256; std::vector<std::complex<double>> a(n);
+            for(int i=0;i<n;++i) a[i]=std::cos(2*std::acos(-1.0)*17*i/n);
+            auto S=fft(a); int b=dominant_bin(S);
+            band_ok = band_ok && b==17 && std::abs(2.0*std::abs(S[b])/n-1.0)<1e-9;
+        }
+        band_ok = band_ok && std::abs(alias_cycles_per_row(1000,20e-6)-0.02)<1e-12
+            && std::abs(alias_cycles_per_row(60000,20e-6)-0.20)<1e-12
+            && std::abs(alias_cycles_per_row(90000,20e-6)-0.20)<1e-12
+            && std::abs(alias_cycles_per_row(50000,20e-6))<1e-12;
+        {
+            PWM bp{976.5625,0.3,0.0}; // f*row = 0.01953125 cycles/row -> bin 20 at n=1024
+            auto sig=row_signal(bp,0.0,0.0,20e-6,250e-6,1024);
+            std::vector<std::complex<double>> X(1024);
+            for(int i=0;i<1024;++i) X[i]=sig[i];
+            X=fft(X); int b=dominant_bin(X);
+            double amp=2.0*std::abs(X[b])/1024;
+            band_ok = band_ok && b==20 && amp>0.05;
+            std::printf("banding dominant_bin=%d amplitude=%.9g predicted_bin=20\n",b,amp);
+        }
+        sensor_ok = sensor_ok && band_ok;
+        std::printf("banding_ok=%d\n",(int)band_ok);
         return (worst<.001 && periodic<1e-10 && constant<1e-10 && filtered<1e-10 && filtered_ref<1e-5 && sensor_ok)?0:1;
     }
     if (bench) {
@@ -281,6 +351,22 @@ int main(int argc, char** argv) {
         auto end=std::chrono::steady_clock::now();
         double a=std::chrono::duration<double,std::milli>(mid-start).count(),b=std::chrono::duration<double,std::milli>(end-mid).count();
         std::fprintf(stderr,"analytic_ms=%.6f sampled_ms=%.6f speedup=%.2f samples=%d sink=%.6f\n",a,b,b/a,samples,(double)sink); return 0;
+    }
+    if (banding) {
+        if (row<=0) throw std::runtime_error("--banding requires --row-us > 0");
+        int n=16; while(n*2<=rows) n*=2; // largest power of two <= rows
+        auto sig=row_signal(p,tau,frame,row,exposure,n);
+        std::vector<std::complex<double>> X(n);
+        double dc=0; for(int i=0;i<n;++i){ X[i]=sig[i]; dc+=sig[i]; } dc/=n;
+        X=fft(X);
+        std::puts("bin,cycles_per_row,period_rows,amplitude");
+        for(int k=1;k<n/2;++k)
+            std::printf("%d,%.9g,%.9g,%.9g\n",k,(double)k/n,(double)n/k,2.0*std::abs(X[k])/n);
+        int b=dominant_bin(X);
+        double nu=alias_cycles_per_row(f,row);
+        std::fprintf(stderr,"banding n=%d dc=%.9g dominant_bin=%d dominant_cycles_per_row=%.9g dominant_period_rows=%.9g dominant_amplitude=%.9g predicted_alias_cycles_per_row=%.9g predicted_bin=%.9g predicted_period_rows=%.9g\n",
+            n,dc,b,(double)b/n,(double)n/b,2.0*std::abs(X[b])/n,nu,nu*n,nu>0?1.0/nu:0.0);
+        return 0;
     }
     if (fpn_sweep) {
         std::mt19937 rng(seed);
