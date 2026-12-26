@@ -92,13 +92,48 @@ int bayer_channel(int x, int y) {
     if ((y&1)==0) return (x&1)==0 ? 0 : 1;
     return (x&1)==0 ? 1 : 2;
 }
+// Bilinear demosaic of an RGGB mosaic (DN domain). Borders replicate the edge sample.
+std::vector<std::array<double,3>> demosaic_bilinear(const std::vector<uint16_t>& m, int w, int h) {
+    auto at=[&](int x,int y)->double{
+        x=std::min(std::max(x,0),w-1); y=std::min(std::max(y,0),h-1);
+        return m[(size_t)y*w+x];
+    };
+    std::vector<std::array<double,3>> rgb((size_t)w*h);
+    for(int y=0;y<h;++y) for(int x=0;x<w;++x){
+        int ch=bayer_channel(x,y);
+        double horiz=0.5*(at(x-1,y)+at(x+1,y));
+        double vert=0.5*(at(x,y-1)+at(x,y+1));
+        double diag=0.25*(at(x-1,y-1)+at(x+1,y-1)+at(x-1,y+1)+at(x+1,y+1));
+        double v=at(x,y), g;
+        if (ch==0)      g=0.5*(horiz+vert);                    // R site: G neighbours cross, B diagonal
+        else if (ch==2) g=0.5*(horiz+vert);                    // B site: same geometry
+        else            g=v;                                   // G site: sampled
+        double r = ch==0 ? v : (ch==2 ? diag : (((y&1)==0) ? horiz : vert));
+        double b = ch==2 ? v : (ch==0 ? diag : (((y&1)==0) ? vert : horiz));
+        rgb[(size_t)y*w+x]={r,g,b};
+    }
+    return rgb;
+}
+// Gray-world auto gains: scale each channel mean to the common mean of the three means.
+std::array<double,3> wb_auto_gains(const std::vector<std::array<double,3>>& rgb) {
+    std::array<double,3> mean{0,0,0};
+    for(auto& p:rgb) for(int c=0;c<3;++c) mean[c]+=p[c];
+    for(int c=0;c<3;++c) mean[c]/=(double)rgb.size();
+    double target=(mean[0]+mean[1]+mean[2])/3.0;
+    std::array<double,3> gains{1,1,1};
+    for(int c=0;c<3;++c) if(mean[c]>0) gains[c]=target/mean[c];
+    return gains;
+}
+void apply_wb(std::vector<std::array<double,3>>& rgb, const std::array<double,3>& gains, double max_dn) {
+    for(auto& p:rgb) for(int c=0;c<3;++c) p[c]=std::min(std::max(p[c]*gains[c],0.0),max_dn);
+}
 int dominant_bin(const std::vector<std::complex<double>>& X) { // excludes DC and Nyquist
     int n=(int)X.size(), best=1; double ba=-1;
     for(int k=1;k<n/2;++k){ double a=std::abs(X[k]); if(a>ba){ba=a;best=k;} }
     return best;
 }
-// Mono sensor chain: light+dark charge -> noise -> saturation -> ADC (with black pedestal) -> DN.
-// No CFA, optics or colour.
+// Sensor chain: light+dark charge -> noise -> saturation -> ADC (with black pedestal) -> DN.
+// Colour (Bayer CFA) is applied by the caller choosing per-pixel electron rates.
 struct Sensor {
     double electrons_per_sec_at_unit = 4e7; // incident rate when light intensity == 1.0
     double full_well_e = 10000.0;           // saturation, electrons
@@ -199,7 +234,8 @@ int main(int argc, char** argv) {
     int width=1920, height=0; // height defaults to --rows when unset
     double scene=1.0, eps=4e7, full_well=10000, read_noise=5, dark_eps=0, black_dn=0;
     int bits=12; unsigned seed=42; bool poisson_shot=false;
-    bool bayer=false; std::string illuminant="blackbody";
+    bool bayer=false, demosaic=false; std::string illuminant="blackbody", wb_mode="none";
+    double wb_r=1, wb_g=1, wb_b=1;
     double illum_temp=6500, illum_mono=550, photons_per_sec=1e8, spec_step=5.0;
     for (int i=1;i<argc;++i) {
         if (!std::strcmp(argv[i],"--test")) {test=true;continue;}
@@ -208,6 +244,14 @@ int main(int argc, char** argv) {
         if (!std::strcmp(argv[i],"--dark-sweep")) {dark_sweep=true;continue;}
         if (!std::strcmp(argv[i],"--fpn-sweep")) {fpn_sweep=true;continue;}
         if (!std::strcmp(argv[i],"--banding")) {banding=true;continue;}
+        if (!std::strcmp(argv[i],"--demosaic")) {demosaic=true;continue;}
+        if (!std::strcmp(argv[i],"--wb")) {
+            if (i+1>=argc) throw std::runtime_error("missing --wb value");
+            const char* val=argv[++i];
+            if (!std::strcmp(val,"auto")||!std::strcmp(val,"manual")||!std::strcmp(val,"none")) wb_mode=val;
+            else throw std::runtime_error("--wb must be auto, manual or none");
+            continue;
+        }
         if (!std::strcmp(argv[i],"--quant-sweep")) {quant_sweep=true;continue;}
         if (!std::strcmp(argv[i],"--color-model") || !std::strcmp(argv[i],"--illuminant")) {
             if (i+1>=argc) throw std::runtime_error("missing value");
@@ -263,12 +307,17 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(key,"--mono-nm")) illum_mono=v;
         else if (!std::strcmp(key,"--photons-per-sec")) photons_per_sec=v;
         else if (!std::strcmp(key,"--step-nm")) spec_step=v;
+        else if (!std::strcmp(key,"--wb-r")) wb_r=v;
+        else if (!std::strcmp(key,"--wb-g")) wb_g=v;
+        else if (!std::strcmp(key,"--wb-b")) wb_b=v;
         else if (!std::strcmp(key,"--ptc-samples") && v>=100 && v<=10000000 && std::floor(v)==v) ptc_samples=(int)v;
         else throw std::runtime_error("unknown option or invalid count");
     }
     if (f<=0 || duty<0 || duty>1 || row<0 || exposure<=0 || tau<0) throw std::runtime_error("invalid physical parameter");
     if (scene<0 || eps<0 || full_well<=0 || read_noise<0 || dark_eps<0 || black_dn<0 || black_dn>=(1<<bits) || prnu<0 || dsnu_e<0) throw std::runtime_error("invalid sensor parameter");
     if (illum_temp<=0 || photons_per_sec<0 || spec_step<0.5 || spec_step>50) throw std::runtime_error("invalid illuminant parameter");
+    if (wb_r<0||wb_g<0||wb_b<0) throw std::runtime_error("invalid wb gain");
+    if (demosaic && !bayer) throw std::runtime_error("--demosaic requires --color-model bayer");
     Sensor sensor{eps, full_well, read_noise, bits};
     sensor.poisson_shot = poisson_shot;
     sensor.dark_e_per_sec = dark_eps;
@@ -406,6 +455,33 @@ int main(int argc, char** argv) {
         }
         sensor_ok = sensor_ok && color_ok;
         std::printf("color_ok=%d\n",(int)color_ok);
+        // Demosaic + WB: a constant RGB scene must be recovered exactly at every pixel,
+        // and gray-world WB must then equalise the channel means.
+        bool dem_ok=true;
+        {
+            const int w=16,h=16;
+            std::vector<uint16_t> mos((size_t)w*h);
+            const uint16_t scene_dn[3]={2000,1000,500};
+            for(int y=0;y<h;++y) for(int x=0;x<w;++x) mos[(size_t)y*w+x]=scene_dn[bayer_channel(x,y)];
+            auto rgb=demosaic_bilinear(mos,w,h);
+            // Interior pixels must be exact; border pixels use clamped neighbours (documented).
+            for(int y=1;y<h-1;++y) for(int x=1;x<w-1;++x){
+                auto& p=rgb[(size_t)y*w+x];
+                dem_ok = dem_ok && std::abs(p[0]-2000)<1e-9 && std::abs(p[1]-1000)<1e-9 && std::abs(p[2]-500)<1e-9;
+            }
+            std::vector<std::array<double,3>> flat((size_t)w*h,{2000,1000,500});
+            auto gains=wb_auto_gains(flat);
+            apply_wb(flat,gains,4095);
+            double target=(2000.0+1000.0+500.0)/3.0;
+            for(auto& p:flat) dem_ok = dem_ok && std::abs(p[0]-target)<1e-6 && std::abs(p[1]-target)<1e-6 && std::abs(p[2]-target)<1e-6;
+            std::printf("demosaic gains=%.9g,%.9g,%.9g target=%.9g\n",gains[0],gains[1],gains[2],target);
+            // Manual gain clamps at max DN.
+            std::vector<std::array<double,3>> one{{3000,1000,500}};
+            apply_wb(one,{2,1,1},4095);
+            dem_ok = dem_ok && one[0][0]==4095;
+        }
+        sensor_ok = sensor_ok && dem_ok;
+        std::printf("demosaic_ok=%d\n",(int)dem_ok);
         return (worst<.001 && periodic<1e-10 && constant<1e-10 && filtered<1e-10 && filtered_ref<1e-5 && sensor_ok)?0:1;
     }
     if (bench) {
@@ -539,15 +615,30 @@ int main(int argc, char** argv) {
                 illuminant.c_str(),illum_temp,eps_c[0],eps_c[1],eps_c[2],
                 ch_cnt[0]?ch_sum[0]/ch_cnt[0]:0,ch_cnt[1]?ch_sum[1]/ch_cnt[1]:0,ch_cnt[2]?ch_sum[2]/ch_cnt[2]:0,
                 ch_cnt[0]?100.0*ch_sat[0]/ch_cnt[0]:0,ch_cnt[1]?100.0*ch_sat[1]/ch_cnt[1]:0,ch_cnt[2]?100.0*ch_sat[2]/ch_cnt[2]:0);
-        if (!raw_path.empty()) { // little-endian uint16, row-major, no header
+        std::vector<uint16_t> rgb16;
+        if (demosaic) {
+            auto rgb=demosaic_bilinear(img,width,h);
+            std::array<double,3> gains{wb_r,wb_g,wb_b};
+            if (wb_mode=="auto") gains=wb_auto_gains(rgb);
+            apply_wb(rgb,gains,max_dn);
+            rgb16.resize(rgb.size()*3);
+            double post[3]={0,0,0};
+            for(size_t i=0;i<rgb.size();++i) for(int c=0;c<3;++c){
+                rgb16[i*3+c]=(uint16_t)std::llround(rgb[i][c]); post[c]+=rgb[i][c];
+            }
+            std::fprintf(stderr,"demosaic=bilinear wb=%s gains=%.9g,%.9g,%.9g mean_rgb_after=%.3f,%.3f,%.3f\n",
+                wb_mode.c_str(),gains[0],gains[1],gains[2],post[0]/rgb.size(),post[1]/rgb.size(),post[2]/rgb.size());
+        }
+        const std::vector<uint16_t>& out = demosaic ? rgb16 : img;
+        if (!raw_path.empty()) { // little-endian uint16, row-major (RGB-interleaved when demosaiced), no header
             std::FILE* fp=std::fopen(raw_path.c_str(),"wb"); if(!fp) throw std::runtime_error("cannot open raw16 output");
-            for(uint16_t dn: img) { unsigned char b[2]={(unsigned char)(dn&0xff),(unsigned char)(dn>>8)}; std::fwrite(b,1,2,fp); }
+            for(uint16_t dn: out) { unsigned char b[2]={(unsigned char)(dn&0xff),(unsigned char)(dn>>8)}; std::fwrite(b,1,2,fp); }
             std::fclose(fp);
         }
-        if (!pgm_path.empty()) { // P5; samples >255 are big-endian per the PGM spec
+        if (!pgm_path.empty()) { // P5 mono / P6 demosaiced; samples >255 are big-endian per the PNM spec
             std::FILE* fp=std::fopen(pgm_path.c_str(),"wb"); if(!fp) throw std::runtime_error("cannot open image output");
-            std::fprintf(fp,"P5\n%d %d\n%u\n",width,h,(unsigned)max_dn);
-            for(uint16_t dn: img) { if(max_dn>255) { unsigned char b[2]={(unsigned char)(dn>>8),(unsigned char)(dn&0xff)}; std::fwrite(b,1,2,fp); } else { unsigned char b=(unsigned char)dn; std::fwrite(&b,1,1,fp); } }
+            std::fprintf(fp,"%s\n%d %d\n%u\n",demosaic?"P6":"P5",width,h,(unsigned)max_dn);
+            for(uint16_t dn: out) { if(max_dn>255) { unsigned char b[2]={(unsigned char)(dn>>8),(unsigned char)(dn&0xff)}; std::fwrite(b,1,2,fp); } else { unsigned char b=(unsigned char)dn; std::fwrite(&b,1,1,fp); } }
             std::fclose(fp);
         }
         std::fprintf(stderr,"image=%dx%d bits=%d mean_dn=%.3f saturated=%.4f%% max_dn=%u\n",width,h,bits,dn_sum/img.size(),100.0*(double)sat/(double)img.size(),(unsigned)max_dn);
