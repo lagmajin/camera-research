@@ -125,8 +125,53 @@ std::array<double,3> wb_auto_gains(const std::vector<std::array<double,3>>& rgb)
     for(int c=0;c<3;++c) if(mean[c]>0) gains[c]=target/mean[c];
     return gains;
 }
+// Colour-patch test chart: 3x2 patches, patch 0 is neutral. Reflectances are
+// per-channel multipliers on the illuminant channel electrons (synthetic scene).
+const double kPatchRefl[6][3] = {{1,1,1},{1,0.2,0.15},{0.2,1,0.25},{0.15,0.25,1},{1,0.9,0.2},{1,0.2,1}};
+int patch_index(int x,int y,int w,int h){
+    int col=std::min(2,(int)((long long)x*3/w)), row=std::min(1,(int)((long long)y*2/h));
+    return row*3+col;
+}
+struct WbFailure {
+    std::array<double,3> gains_gw, gains_ideal, neutral_after_gw;
+    double spread_pct;
+};
+// Electron-domain scene simulation: mosaic -> demosaic -> gray-world vs neutral-patch gains.
+// Interior pixels only (2 px margin) so border clamp effects do not pollute the metrics.
+WbFailure simulate_wb_failure(const std::array<double,3>& eps_c, double exposure, int w, int h, bool colored) {
+    std::vector<double> mos((size_t)w*h);
+    for(int y=0;y<h;++y) for(int x=0;x<w;++x){
+        int ch=bayer_channel(x,y);
+        double r = colored ? kPatchRefl[patch_index(x,y,w,h)][ch] : 1.0;
+        mos[(size_t)y*w+x]=eps_c[ch]*exposure*r;
+    }
+    auto rgb=demosaic_bilinear(mos,w,h);
+    std::vector<std::array<double,3>> all_in, neu_in;
+    for(int y=2;y<h-2;++y) for(int x=2;x<w-2;++x){
+        all_in.push_back(rgb[(size_t)y*w+x]);
+        if (patch_index(x,y,w,h)==0) neu_in.push_back(rgb[(size_t)y*w+x]);
+    }
+    WbFailure out;
+    out.gains_gw=wb_auto_gains(all_in);
+    out.gains_ideal=wb_auto_gains(neu_in);
+    out.neutral_after_gw={0,0,0};
+    for(auto& p:neu_in) for(int c=0;c<3;++c) out.neutral_after_gw[c]+=p[c]*out.gains_gw[c];
+    for(int c=0;c<3;++c) out.neutral_after_gw[c]/=(double)neu_in.size();
+    double mx=*std::max_element(out.neutral_after_gw.begin(),out.neutral_after_gw.end());
+    double mn=*std::min_element(out.neutral_after_gw.begin(),out.neutral_after_gw.end());
+    double mean=(out.neutral_after_gw[0]+out.neutral_after_gw[1]+out.neutral_after_gw[2])/3.0;
+    out.spread_pct = mean>0 ? 100.0*(mx-mn)/mean : 0.0;
+    return out;
+}
 void apply_wb(std::vector<std::array<double,3>>& rgb, const std::array<double,3>& gains, double max_dn) {
     for(auto& p:rgb) for(int c=0;c<3;++c) p[c]=std::min(std::max(p[c]*gains[c],0.0),max_dn);
+}
+std::array<double,3> illuminant_eps(const std::string& illuminant, double temp, double mono_nm, double photons, double step) {
+    auto gg=spectral::make_grid(step);
+    std::vector<double> S = illuminant=="blackbody" ? spectral::spectrum_blackbody(gg,temp)
+                        : illuminant=="flat" ? spectral::spectrum_flat_n(gg)
+                        : spectral::spectrum_mono(gg,mono_nm);
+    return spectral::channel_electrons_per_sec(gg,S,photons);
 }
 int dominant_bin(const std::vector<std::complex<double>>& X) { // excludes DC and Nyquist
     int n=(int)X.size(), best=1; double ba=-1;
@@ -235,7 +280,8 @@ int main(int argc, char** argv) {
     int width=1920, height=0; // height defaults to --rows when unset
     double scene=1.0, eps=4e7, full_well=10000, read_noise=5, dark_eps=0, black_dn=0;
     int bits=12; unsigned seed=42; bool poisson_shot=false;
-    bool bayer=false, demosaic=false, linear=false; std::string illuminant="blackbody", wb_mode="none";
+    bool bayer=false, demosaic=false, linear=false, wb_failure=false;
+    std::string illuminant="blackbody", wb_mode="none", scene_pattern="uniform";
     double wb_r=1, wb_g=1, wb_b=1;
     double illum_temp=6500, illum_mono=550, photons_per_sec=1e8, spec_step=5.0;
     for (int i=1;i<argc;++i) {
@@ -247,6 +293,14 @@ int main(int argc, char** argv) {
         if (!std::strcmp(argv[i],"--banding")) {banding=true;continue;}
         if (!std::strcmp(argv[i],"--demosaic")) {demosaic=true;continue;}
         if (!std::strcmp(argv[i],"--linear")) {linear=true;continue;}
+        if (!std::strcmp(argv[i],"--wb-failure")) {wb_failure=true;continue;}
+        if (!std::strcmp(argv[i],"--scene-pattern")) {
+            if (i+1>=argc) throw std::runtime_error("missing --scene-pattern value");
+            const char* val=argv[++i];
+            if (!std::strcmp(val,"uniform")||!std::strcmp(val,"blocks")) scene_pattern=val;
+            else throw std::runtime_error("--scene-pattern must be uniform or blocks");
+            continue;
+        }
         if (!std::strcmp(argv[i],"--wb")) {
             if (i+1>=argc) throw std::runtime_error("missing --wb value");
             const char* val=argv[++i];
@@ -321,6 +375,7 @@ int main(int argc, char** argv) {
     if (wb_r<0||wb_g<0||wb_b<0) throw std::runtime_error("invalid wb gain");
     if (demosaic && !bayer) throw std::runtime_error("--demosaic requires --color-model bayer");
     if (linear && !demosaic) throw std::runtime_error("--linear requires --demosaic");
+    if (scene_pattern=="blocks" && !bayer) throw std::runtime_error("--scene-pattern blocks requires --color-model bayer");
     Sensor sensor{eps, full_well, read_noise, bits};
     sensor.poisson_shot = poisson_shot;
     sensor.dark_e_per_sec = dark_eps;
@@ -524,6 +579,21 @@ int main(int argc, char** argv) {
         }
         sensor_ok = sensor_ok && lin_ok;
         std::printf("linear_ok=%d\n",(int)lin_ok);
+        // Gray-world failure: with only neutral patches GW gains equal the ideal
+        // (neutral-patch) gains; with coloured patches they must visibly miss.
+        bool wbf_ok=true;
+        {
+            auto eps_c=illuminant_eps("blackbody",6500,550,1e8,5.0);
+            auto colored=simulate_wb_failure(eps_c,250e-6,128,128,true);
+            auto uniform=simulate_wb_failure(eps_c,250e-6,128,128,false);
+            wbf_ok = wbf_ok && uniform.spread_pct<0.01
+                && colored.spread_pct>15.0 && colored.spread_pct<35.0
+                && std::abs(uniform.gains_gw[2]-uniform.gains_ideal[2])/uniform.gains_ideal[2]<1e-9;
+            std::printf("wb_failure uniform_spread=%.9g%% colored_spread=%.9g%% neutral_after_gw=%.9g,%.9g,%.9g\n",
+                uniform.spread_pct,colored.spread_pct,colored.neutral_after_gw[0],colored.neutral_after_gw[1],colored.neutral_after_gw[2]);
+        }
+        sensor_ok = sensor_ok && wbf_ok;
+        std::printf("wb_failure_ok=%d\n",(int)wbf_ok);
         return (worst<.001 && periodic<1e-10 && constant<1e-10 && filtered<1e-10 && filtered_ref<1e-5 && sensor_ok)?0:1;
     }
     if (bench) {
@@ -534,6 +604,18 @@ int main(int argc, char** argv) {
         auto end=std::chrono::steady_clock::now();
         double a=std::chrono::duration<double,std::milli>(mid-start).count(),b=std::chrono::duration<double,std::milli>(end-mid).count();
         std::fprintf(stderr,"analytic_ms=%.6f sampled_ms=%.6f speedup=%.2f samples=%d sink=%.6f\n",a,b,b/a,samples,(double)sink); return 0;
+    }
+    if (wb_failure) {
+        int h = height>0 ? height : rows;
+        auto eps_c=illuminant_eps(illuminant,illum_temp,illum_mono,photons_per_sec,spec_step);
+        auto fail=simulate_wb_failure(eps_c,exposure,width,h,true);
+        auto ctrl=simulate_wb_failure(eps_c,exposure,width,h,false);
+        std::fprintf(stderr,"wb_failure illuminant=%s temp=%.9g eps_rgb=%.9g,%.9g,%.9g\n",illuminant.c_str(),illum_temp,eps_c[0],eps_c[1],eps_c[2]);
+        std::fprintf(stderr,"wb_failure colored gains_gw=%.9g,%.9g,%.9g gains_ideal=%.9g,%.9g,%.9g neutral_after_gw=%.9g,%.9g,%.9g neutral_spread_pct=%.9g\n",
+            fail.gains_gw[0],fail.gains_gw[1],fail.gains_gw[2],fail.gains_ideal[0],fail.gains_ideal[1],fail.gains_ideal[2],
+            fail.neutral_after_gw[0],fail.neutral_after_gw[1],fail.neutral_after_gw[2],fail.spread_pct);
+        std::fprintf(stderr,"wb_failure uniform_control neutral_spread_pct=%.9g\n",ctrl.spread_pct);
+        return 0;
     }
     if (quant_sweep) {
         // Bits 1..16 x signal levels. A mid-scale pedestal keeps the e=0 point unclipped
@@ -626,13 +708,7 @@ int main(int argc, char** argv) {
         FixedPattern fp;
         if (prnu>0 || dsnu_e>0) fp=make_pattern(width*h,prnu,dsnu_e,rng);
         std::array<double,3> eps_c{0,0,0};
-        if (bayer) {
-            auto gg=spectral::make_grid(spec_step);
-            std::vector<double> S = illuminant=="blackbody" ? spectral::spectrum_blackbody(gg,illum_temp)
-                                : illuminant=="flat" ? spectral::spectrum_flat_n(gg)
-                                : spectral::spectrum_mono(gg,illum_mono);
-            eps_c=spectral::channel_electrons_per_sec(gg,S,photons_per_sec);
-        }
+        if (bayer) eps_c=illuminant_eps(illuminant,illum_temp,illum_mono,photons_per_sec,spec_step);
         std::vector<uint16_t> img((size_t)width*h);
         uint16_t max_dn=(uint16_t)((1u<<bits)-1u); long long sat=0; double dn_sum=0;
         double ch_sum[3]={0,0,0}; long long ch_cnt[3]={0,0,0}; long long ch_sat[3]={0,0,0};
@@ -646,7 +722,7 @@ int main(int argc, char** argv) {
                 double d = fp.gain.empty() ? 0.0 : fp.dsnu_e[idx];
                 double se = sig_e;
                 int ch=1;
-                if (bayer) { ch=bayer_channel(x,y); se = m*scene*exposure*eps_c[ch]; }
+                if (bayer) { ch=bayer_channel(x,y); se = m*scene*exposure*eps_c[ch]; if (scene_pattern=="blocks") se*=kPatchRefl[patch_index(x,y,width,h)][ch]; }
                 uint16_t dn = sensor.apply_charge(se,dk_e,g,d,rng);
                 img[(size_t)y*width+x]=dn; dn_sum+=dn; if(dn==max_dn) ++sat;
                 if (bayer) { ch_sum[ch]+=dn; ++ch_cnt[ch]; if(dn==max_dn) ++ch_sat[ch]; }
