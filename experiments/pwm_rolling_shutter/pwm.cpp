@@ -4,8 +4,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cstdint>
 #include <random>
 #include <stdexcept>
+#include <string>
+#include <vector>
 
 // Time is in seconds. The signal is periodic and begins high at phase zero.
 struct PWM {
@@ -44,14 +47,47 @@ struct PWM {
         return (filtered_prefix(start + exposure, tau) - filtered_prefix(start, tau)) / exposure;
     }
 };
+// Mono sensor chain: time-averaged light -> electrons -> noise -> saturation -> DN.
+// No CFA, black level, optics or colour: one channel per pixel.
+struct Sensor {
+    double electrons_per_sec_at_unit = 4e7; // incident rate when light intensity == 1.0
+    double full_well_e = 10000.0;           // saturation, electrons
+    double read_noise_e = 5.0;              // Gaussian read noise, electrons (rms)
+    int bits = 12;                          // output depth, 1..16
+    double electrons(double mean, double exposure, double scene) const {
+        return mean * scene * exposure * electrons_per_sec_at_unit;
+    }
+    uint16_t quantize(double e) const {
+        double sat = std::min(std::max(e, 0.0), full_well_e);
+        double max_dn = static_cast<double>((1u << bits) - 1u);
+        return static_cast<uint16_t>(std::llround(sat / full_well_e * max_dn));
+    }
+    // Shot noise as Gaussian with sigma=sqrt(e) (Poisson approximation), plus read noise.
+    uint16_t apply(double mean, double exposure, double scene, std::mt19937& rng) const {
+        double e = electrons(mean, exposure, scene);
+        double sigma = std::sqrt(std::max(e, 0.0) + read_noise_e * read_noise_e);
+        std::normal_distribution<double> n(0.0, sigma);
+        return quantize(e + n(rng));
+    }
+};
 int main(int argc, char** argv) {
  try {
     double f=1000, duty=.3, phase=0, row=20e-6, exposure=250e-6, tau=0, frame=0;
     int rows=1080, samples=4096;
     bool test=false, bench=false;
+    // Image/sensor mode (opt-in; default CSV-to-stdout behaviour is unchanged).
+    std::string pgm_path, raw_path;
+    int width=1920, height=0; // height defaults to --rows when unset
+    double scene=1.0, eps=4e7, full_well=10000, read_noise=5;
+    int bits=12; unsigned seed=42;
     for (int i=1;i<argc;++i) {
         if (!std::strcmp(argv[i],"--test")) {test=true;continue;}
         if (!std::strcmp(argv[i],"--bench")) {bench=true;continue;}
+        if (!std::strcmp(argv[i],"--image") || !std::strcmp(argv[i],"--raw16")) {
+            if (i+1>=argc) throw std::runtime_error("missing output path");
+            if (!std::strcmp(argv[i],"--image")) pgm_path = argv[++i]; else raw_path = argv[++i];
+            continue;
+        }
         if (i+1>=argc) throw std::runtime_error("missing option value");
         char* end=nullptr; double v=std::strtod(argv[++i], &end);
         if (*end || end==argv[i] || !std::isfinite(v)) throw std::runtime_error("invalid number");
@@ -62,9 +98,19 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(key,"--frame-us")) frame=v*1e-6;
         else if (!std::strcmp(key,"--rows") && v>=1 && v<=1000000 && std::floor(v)==v) rows=(int)v;
         else if (!std::strcmp(key,"--samples") && v>=1 && v<=10000000 && std::floor(v)==v) samples=(int)v;
+        else if (!std::strcmp(key,"--width") && v>=1 && v<=100000 && std::floor(v)==v) width=(int)v;
+        else if (!std::strcmp(key,"--height") && v>=1 && v<=100000 && std::floor(v)==v) height=(int)v;
+        else if (!std::strcmp(key,"--scene")) scene=v;
+        else if (!std::strcmp(key,"--signal-eps")) eps=v;
+        else if (!std::strcmp(key,"--full-well-e")) full_well=v;
+        else if (!std::strcmp(key,"--read-noise-e")) read_noise=v;
+        else if (!std::strcmp(key,"--bits") && v>=1 && v<=16 && std::floor(v)==v) bits=(int)v;
+        else if (!std::strcmp(key,"--seed") && v>=0 && v<=4294967295.0 && std::floor(v)==v) seed=(unsigned)v;
         else throw std::runtime_error("unknown option or invalid count");
     }
     if (f<=0 || duty<0 || duty>1 || row<0 || exposure<=0 || tau<0) throw std::runtime_error("invalid physical parameter");
+    if (scene<0 || eps<0 || full_well<=0 || read_noise<0) throw std::runtime_error("invalid sensor parameter");
+    Sensor sensor{eps, full_well, read_noise, bits};
     PWM p{f,duty,phase};
     if (test) {
         std::mt19937 rng(42); std::uniform_real_distribution<double> U(0,1);
@@ -86,7 +132,20 @@ int main(int argc, char** argv) {
         }
         for(int i=0;i<100;++i) {double t=i*13e-6; periodic=std::max(periodic,std::abs(p.mean(t,1/f)-duty)); PWM one{f,1,phase}; constant=std::max(constant,std::abs(one.mean(t,exposure)-1)); filtered=std::max(filtered,std::abs(p.filtered_mean(t,1/f,0.0001)-duty));}
         std::printf("random max_error=%.9g (%d cases, 16384 samples)\ninteger_period_error=%.9g constant_error=%.9g filtered_period_error=%.9g filtered_sample_error=%.9g\n",worst,trials,periodic,constant,filtered,filtered_ref);
-        return (worst<.001 && periodic<1e-10 && constant<1e-10 && filtered<1e-10 && filtered_ref<1e-5)?0:1;
+        // Sensor chain checks: electrons, saturation and quantization are exact;
+        // the noisy path is checked statistically against its noiseless electron count.
+        Sensor s{4e7,10000,0,12};
+        double e_full=s.electrons(1.0,250e-6,1.0); // 10000 e- == full well
+        bool sensor_ok = std::abs(e_full-10000)<1e-6
+            && s.quantize(0)==0 && s.quantize(10000)==4095 && s.quantize(5000)==2048
+            && s.quantize(-1)==0 && s.quantize(20000)==4095;
+        std::mt19937 srng(123); double dn_sum=0; const int sn=200000;
+        Sensor noisy{4e7,10000,0,12}; // shot noise only
+        for(int i=0;i<sn;++i) dn_sum+=noisy.apply(0.3,250e-6,1.0,srng); // e=3000
+        double e_est=dn_sum/sn/4095.0*10000;
+        sensor_ok = sensor_ok && std::abs(e_est-3000)<30; // ~13 sigma of the mean
+        std::printf("sensor_e_full=%.9g sensor_noisy_e_est=%.9g (expected 3000) sensor_ok=%d\n",e_full,e_est,(int)sensor_ok);
+        return (worst<.001 && periodic<1e-10 && constant<1e-10 && filtered<1e-10 && filtered_ref<1e-5 && sensor_ok)?0:1;
     }
     if (bench) {
         volatile double sink=0; auto start=std::chrono::steady_clock::now();
@@ -96,6 +155,34 @@ int main(int argc, char** argv) {
         auto end=std::chrono::steady_clock::now();
         double a=std::chrono::duration<double,std::milli>(mid-start).count(),b=std::chrono::duration<double,std::milli>(end-mid).count();
         std::fprintf(stderr,"analytic_ms=%.6f sampled_ms=%.6f speedup=%.2f samples=%d sink=%.6f\n",a,b,b/a,samples,(double)sink); return 0;
+    }
+    if (!pgm_path.empty() || !raw_path.empty()) {
+        int h = height>0 ? height : rows;
+        if ((long long)width*h > 100000000LL) throw std::runtime_error("image too large");
+        std::mt19937 rng(seed);
+        std::vector<uint16_t> img((size_t)width*h);
+        uint16_t max_dn=(uint16_t)((1u<<bits)-1u); long long sat=0; double dn_sum=0;
+        for(int y=0;y<h;++y) {
+            double t=frame+y*row;
+            double m = tau>0 ? p.filtered_mean(t,exposure,tau) : p.mean(t,exposure);
+            for(int x=0;x<width;++x) {
+                uint16_t dn=sensor.apply(m,exposure,scene,rng);
+                img[(size_t)y*width+x]=dn; dn_sum+=dn; if(dn==max_dn) ++sat;
+            }
+        }
+        if (!raw_path.empty()) { // little-endian uint16, row-major, no header
+            std::FILE* fp=std::fopen(raw_path.c_str(),"wb"); if(!fp) throw std::runtime_error("cannot open raw16 output");
+            for(uint16_t dn: img) { unsigned char b[2]={(unsigned char)(dn&0xff),(unsigned char)(dn>>8)}; std::fwrite(b,1,2,fp); }
+            std::fclose(fp);
+        }
+        if (!pgm_path.empty()) { // P5; samples >255 are big-endian per the PGM spec
+            std::FILE* fp=std::fopen(pgm_path.c_str(),"wb"); if(!fp) throw std::runtime_error("cannot open image output");
+            std::fprintf(fp,"P5\n%d %d\n%u\n",width,h,(unsigned)max_dn);
+            for(uint16_t dn: img) { if(max_dn>255) { unsigned char b[2]={(unsigned char)(dn>>8),(unsigned char)(dn&0xff)}; std::fwrite(b,1,2,fp); } else { unsigned char b=(unsigned char)dn; std::fwrite(&b,1,1,fp); } }
+            std::fclose(fp);
+        }
+        std::fprintf(stderr,"image=%dx%d bits=%d mean_dn=%.3f saturated=%.4f%% max_dn=%u\n",width,h,bits,dn_sum/img.size(),100.0*(double)sat/(double)img.size(),(unsigned)max_dn);
+        return 0;
     }
     std::puts("row,start_us,mean,filtered_mean");
     for(int i=0;i<rows;++i) {double t=frame+i*row; std::printf("%d,%.9f,%.12g,%.12g\n",i,t*1e6,p.mean(t,exposure),tau>0?p.filtered_mean(t,exposure,tau):p.mean(t,exposure));}
