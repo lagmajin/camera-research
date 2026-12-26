@@ -47,21 +47,25 @@ struct PWM {
         return (filtered_prefix(start + exposure, tau) - filtered_prefix(start, tau)) / exposure;
     }
 };
-// Mono sensor chain: time-averaged light -> electrons -> noise -> saturation -> DN.
-// No CFA, black level, optics or colour: one channel per pixel.
+// Mono sensor chain: light+dark charge -> noise -> saturation -> ADC (with black pedestal) -> DN.
+// No CFA, optics or colour.
 struct Sensor {
     double electrons_per_sec_at_unit = 4e7; // incident rate when light intensity == 1.0
     double full_well_e = 10000.0;           // saturation, electrons
     double read_noise_e = 5.0;              // Gaussian read noise, electrons (rms)
     int bits = 12;                          // output depth, 1..16
     bool poisson_shot = false;              // false: Gaussian sqrt(e) approx; true: exact Poisson
+    double dark_e_per_sec = 0.0;            // dark current generated during exposure, e-/s
+    double black_level_dn = 0.0;            // ADC pedestal in DN (eats saturation headroom)
     double electrons(double mean, double exposure, double scene) const {
         return mean * scene * exposure * electrons_per_sec_at_unit;
     }
+    double dark_electrons(double exposure) const { return dark_e_per_sec * exposure; }
     uint16_t quantize(double e) const {
-        double sat = std::min(std::max(e, 0.0), full_well_e);
+        double sat = std::min(e, full_well_e); // charge saturates above full well; read noise may go negative
         double max_dn = static_cast<double>((1u << bits) - 1u);
-        return static_cast<uint16_t>(std::llround(sat / full_well_e * max_dn));
+        double dn = std::llround(sat / full_well_e * max_dn + black_level_dn);
+        return static_cast<uint16_t>(std::min(std::max(dn, 0.0), max_dn));
     }
     double dn_per_e() const { return static_cast<double>((1u << bits) - 1u) / full_well_e; }
     // Shot noise as Gaussian with sigma=sqrt(e) (Poisson approximation), plus read noise.
@@ -76,7 +80,8 @@ struct Sensor {
         return e + n(rng);
     }
     uint16_t apply(double mean, double exposure, double scene, std::mt19937& rng) const {
-        return quantize(noisy_electrons(electrons(mean, exposure, scene), rng));
+        double charge = electrons(mean, exposure, scene) + dark_electrons(exposure);
+        return quantize(noisy_electrons(charge, rng));
     }
 };
 // Photon-transfer statistics at one true electron level: temporal mean/variance of DN.
@@ -86,23 +91,24 @@ PtcPoint measure_ptc(const Sensor& s, double electrons, int n, std::mt19937& rng
     for(int i=0;i<n;++i){ double dn=s.quantize(s.noisy_electrons(electrons,rng)); sum+=dn; sumsq+=dn*dn; }
     double mean=sum/n, var=(sumsq/n-mean*mean)*n/(n-1.0);
     double g=s.dn_per_e();
-    return {electrons, mean, var, mean/g, var/(g*g)};
+    return {electrons, mean, var, (mean-s.black_level_dn)/g, var/(g*g)};
 }
 int main(int argc, char** argv) {
  try {
     double f=1000, duty=.3, phase=0, row=20e-6, exposure=250e-6, tau=0, frame=0;
     int rows=1080, samples=4096;
-    bool test=false, bench=false, ptc=false;
+    bool test=false, bench=false, ptc=false, dark_sweep=false;
     int ptc_samples=20000;
     // Image/sensor mode (opt-in; default CSV-to-stdout behaviour is unchanged).
     std::string pgm_path, raw_path;
     int width=1920, height=0; // height defaults to --rows when unset
-    double scene=1.0, eps=4e7, full_well=10000, read_noise=5;
+    double scene=1.0, eps=4e7, full_well=10000, read_noise=5, dark_eps=0, black_dn=0;
     int bits=12; unsigned seed=42; bool poisson_shot=false;
     for (int i=1;i<argc;++i) {
         if (!std::strcmp(argv[i],"--test")) {test=true;continue;}
         if (!std::strcmp(argv[i],"--bench")) {bench=true;continue;}
         if (!std::strcmp(argv[i],"--ptc")) {ptc=true;continue;}
+        if (!std::strcmp(argv[i],"--dark-sweep")) {dark_sweep=true;continue;}
         if (!std::strcmp(argv[i],"--shot")) {
             if (i+1>=argc) throw std::runtime_error("missing --shot value");
             if (!std::strcmp(argv[++i],"gaussian")) poisson_shot=false;
@@ -131,15 +137,19 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(key,"--signal-eps")) eps=v;
         else if (!std::strcmp(key,"--full-well-e")) full_well=v;
         else if (!std::strcmp(key,"--read-noise-e")) read_noise=v;
+        else if (!std::strcmp(key,"--dark-eps")) dark_eps=v;
+        else if (!std::strcmp(key,"--black-dn") && std::floor(v)==v) black_dn=v;
         else if (!std::strcmp(key,"--bits") && v>=1 && v<=16 && std::floor(v)==v) bits=(int)v;
         else if (!std::strcmp(key,"--seed") && v>=0 && v<=4294967295.0 && std::floor(v)==v) seed=(unsigned)v;
         else if (!std::strcmp(key,"--ptc-samples") && v>=100 && v<=10000000 && std::floor(v)==v) ptc_samples=(int)v;
         else throw std::runtime_error("unknown option or invalid count");
     }
     if (f<=0 || duty<0 || duty>1 || row<0 || exposure<=0 || tau<0) throw std::runtime_error("invalid physical parameter");
-    if (scene<0 || eps<0 || full_well<=0 || read_noise<0) throw std::runtime_error("invalid sensor parameter");
+    if (scene<0 || eps<0 || full_well<=0 || read_noise<0 || dark_eps<0 || black_dn<0 || black_dn>=(1<<bits)) throw std::runtime_error("invalid sensor parameter");
     Sensor sensor{eps, full_well, read_noise, bits};
     sensor.poisson_shot = poisson_shot;
+    sensor.dark_e_per_sec = dark_eps;
+    sensor.black_level_dn = black_dn;
     PWM p{f,duty,phase};
     if (test) {
         std::mt19937 rng(42); std::uniform_real_distribution<double> U(0,1);
@@ -190,6 +200,19 @@ int main(int argc, char** argv) {
         bool pois_ok = std::abs(pp.var_e-1025.5)/1025.5<0.03 && std::abs(pp.mean_e-1000)<20;
         sensor_ok = sensor_ok && pois_ok;
         std::printf("poisson_ptc mean_e=%.6g var_e=%.6g ok=%d\n",pp.mean_e,pp.var_e,(int)pois_ok);
+        // Dark + pedestal: with black_dn >> read sigma in DN, dark stats are unclipped:
+        // mean_e tracks dark_eps*t and var_e = dark_e + read^2. Without pedestal the t=0
+        // point is truncated (half-normal), which the sweep exposes.
+        Sensor ds{4e7,10000,5,12,false,1e6,256};
+        bool dark_ok = std::abs(ds.dark_electrons(0.01)-10000)<1e-9
+            && ds.quantize(0)==256 && ds.quantize(100000)==4095;
+        PtcPoint dp=measure_ptc(ds,ds.dark_electrons(0.001),100000,prng); // 1000 dark e-
+        dark_ok = dark_ok && std::abs(dp.mean_e-1000)<20 && std::abs(dp.var_e-1025.5)<31;
+        Sensor ds0{4e7,10000,5,12,false,1e6,0};
+        PtcPoint dp0=measure_ptc(ds0,0.0,100000,prng);
+        dark_ok = dark_ok && dp0.var_e<15; // clipped half-normal, NOT read^2=25
+        sensor_ok = sensor_ok && dark_ok;
+        std::printf("dark_ptc pedestal mean_e=%.6g var_e=%.6g no_pedestal_t0_var=%.6g ok=%d\n",dp.mean_e,dp.var_e,dp0.var_e,(int)dark_ok);
         return (worst<.001 && periodic<1e-10 && constant<1e-10 && filtered<1e-10 && filtered_ref<1e-5 && sensor_ok)?0:1;
     }
     if (bench) {
@@ -200,6 +223,22 @@ int main(int argc, char** argv) {
         auto end=std::chrono::steady_clock::now();
         double a=std::chrono::duration<double,std::milli>(mid-start).count(),b=std::chrono::duration<double,std::milli>(end-mid).count();
         std::fprintf(stderr,"analytic_ms=%.6f sampled_ms=%.6f speedup=%.2f samples=%d sink=%.6f\n",a,b,b/a,samples,(double)sink); return 0;
+    }
+    if (dark_sweep) {
+        // Darkness only: charge = dark rate x exposure. mean_e slope = dark rate;
+        // var_e intercept (extrapolated to t=0) = read^2, unless the ADC clips at 0 (black_dn=0).
+        std::mt19937 rng(seed);
+        std::puts("exposure_s,electrons_in,mean_dn,var_dn,mean_e,var_e");
+        double sx=0,sy=0,sxx=0,sxy=0; int np=0;
+        for(double t : {0.0,1e-4,3e-4,1e-3,3e-3,1e-2,3e-2,1e-1,3e-1,1.0}) {
+            PtcPoint pt=measure_ptc(sensor,sensor.dark_electrons(t),ptc_samples,rng);
+            std::printf("%.9g,%.9g,%.9g,%.9g,%.9g,%.9g\n",t,pt.electrons_in,pt.mean_dn,pt.var_dn,pt.mean_e,pt.var_e);
+            sx+=t; sy+=pt.mean_e; sxx+=t*t; sxy+=t*pt.mean_e; ++np;
+        }
+        double denom=np*sxx-sx*sx, slope=(np*sxy-sx*sy)/denom, intercept=(sy-slope*sx)/np;
+        std::fprintf(stderr,"dark_fit rate_e_per_s=%.9g intercept_e=%.9g black_dn=%.9g dark_eps=%.9g samples=%d\n",
+            slope,intercept,black_dn,dark_eps,ptc_samples);
+        return 0;
     }
     if (ptc) {
         // Sweep true electron level (fractions of full well, avoiding the saturation clip) and
