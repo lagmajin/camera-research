@@ -10,6 +10,7 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include "../common/spectral_qe.hpp"
 
 // Time is in seconds. The signal is periodic and begins high at phase zero.
 struct PWM {
@@ -85,6 +86,11 @@ std::vector<std::complex<double>> fft(std::vector<std::complex<double>> a) {
         }
     }
     return a;
+}
+// RGGB Bayer mosaic: 0=R, 1=G, 2=B.
+int bayer_channel(int x, int y) {
+    if ((y&1)==0) return (x&1)==0 ? 0 : 1;
+    return (x&1)==0 ? 1 : 2;
 }
 int dominant_bin(const std::vector<std::complex<double>>& X) { // excludes DC and Nyquist
     int n=(int)X.size(), best=1; double ba=-1;
@@ -193,6 +199,8 @@ int main(int argc, char** argv) {
     int width=1920, height=0; // height defaults to --rows when unset
     double scene=1.0, eps=4e7, full_well=10000, read_noise=5, dark_eps=0, black_dn=0;
     int bits=12; unsigned seed=42; bool poisson_shot=false;
+    bool bayer=false; std::string illuminant="blackbody";
+    double illum_temp=6500, illum_mono=550, photons_per_sec=1e8, spec_step=5.0;
     for (int i=1;i<argc;++i) {
         if (!std::strcmp(argv[i],"--test")) {test=true;continue;}
         if (!std::strcmp(argv[i],"--bench")) {bench=true;continue;}
@@ -201,6 +209,20 @@ int main(int argc, char** argv) {
         if (!std::strcmp(argv[i],"--fpn-sweep")) {fpn_sweep=true;continue;}
         if (!std::strcmp(argv[i],"--banding")) {banding=true;continue;}
         if (!std::strcmp(argv[i],"--quant-sweep")) {quant_sweep=true;continue;}
+        if (!std::strcmp(argv[i],"--color-model") || !std::strcmp(argv[i],"--illuminant")) {
+            if (i+1>=argc) throw std::runtime_error("missing value");
+            bool iscm = !std::strcmp(argv[i],"--color-model");
+            const char* val=argv[++i];
+            if (iscm) {
+                if (!std::strcmp(val,"bayer")) bayer=true;
+                else if (!std::strcmp(val,"mono")) bayer=false;
+                else throw std::runtime_error("--color-model must be mono or bayer");
+            } else {
+                if (!std::strcmp(val,"blackbody")||!std::strcmp(val,"flat")||!std::strcmp(val,"mono")) illuminant=val;
+                else throw std::runtime_error("--illuminant must be blackbody, flat or mono");
+            }
+            continue;
+        }
         if (!std::strcmp(argv[i],"--shot")) {
             if (i+1>=argc) throw std::runtime_error("missing --shot value");
             if (!std::strcmp(argv[++i],"gaussian")) poisson_shot=false;
@@ -237,11 +259,16 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(key,"--black-dn") && std::floor(v)==v) black_dn=v;
         else if (!std::strcmp(key,"--bits") && v>=1 && v<=16 && std::floor(v)==v) bits=(int)v;
         else if (!std::strcmp(key,"--seed") && v>=0 && v<=4294967295.0 && std::floor(v)==v) seed=(unsigned)v;
+        else if (!std::strcmp(key,"--temp")) illum_temp=v;
+        else if (!std::strcmp(key,"--mono-nm")) illum_mono=v;
+        else if (!std::strcmp(key,"--photons-per-sec")) photons_per_sec=v;
+        else if (!std::strcmp(key,"--step-nm")) spec_step=v;
         else if (!std::strcmp(key,"--ptc-samples") && v>=100 && v<=10000000 && std::floor(v)==v) ptc_samples=(int)v;
         else throw std::runtime_error("unknown option or invalid count");
     }
     if (f<=0 || duty<0 || duty>1 || row<0 || exposure<=0 || tau<0) throw std::runtime_error("invalid physical parameter");
     if (scene<0 || eps<0 || full_well<=0 || read_noise<0 || dark_eps<0 || black_dn<0 || black_dn>=(1<<bits) || prnu<0 || dsnu_e<0) throw std::runtime_error("invalid sensor parameter");
+    if (illum_temp<=0 || photons_per_sec<0 || spec_step<0.5 || spec_step>50) throw std::runtime_error("invalid illuminant parameter");
     Sensor sensor{eps, full_well, read_noise, bits};
     sensor.poisson_shot = poisson_shot;
     sensor.dark_e_per_sec = dark_eps;
@@ -364,6 +391,21 @@ int main(int argc, char** argv) {
         quant_ok = quant_ok && crossover_bits==10;
         sensor_ok = sensor_ok && quant_ok;
         std::printf("quant_ok=%d crossover_bits=%d worst_rel=%.4g\n",(int)quant_ok,crossover_bits,worst_q_rel);
+        // Colour chain: Bayer RGGB assignment and illuminant-dependent channel electrons.
+        bool color_ok = bayer_channel(0,0)==0 && bayer_channel(1,0)==1 && bayer_channel(0,1)==1 && bayer_channel(1,1)==2
+            && bayer_channel(2,0)==0 && bayer_channel(3,3)==2;
+        {
+            auto g5=spectral::make_grid(5.0);
+            auto e3200=spectral::channel_electrons_per_sec(g5,spectral::spectrum_blackbody(g5,3200),1e8);
+            auto e6500=spectral::channel_electrons_per_sec(g5,spectral::spectrum_blackbody(g5,6500),1e8);
+            auto emono=spectral::channel_electrons_per_sec(g5,spectral::spectrum_mono(g5,630.0),1e8);
+            color_ok = color_ok && e3200[2]<e6500[2] && e3200[0]>e6500[0]
+                && std::abs(emono[0]-0.55e8)/0.55e8<1e-12;
+            std::printf("color 3200K eps RGB=%.9g,%.9g,%.9g 6500K=%.9g,%.9g,%.9g mono630R=%.9g\n",
+                e3200[0],e3200[1],e3200[2],e6500[0],e6500[1],e6500[2],emono[0]);
+        }
+        sensor_ok = sensor_ok && color_ok;
+        std::printf("color_ok=%d\n",(int)color_ok);
         return (worst<.001 && periodic<1e-10 && constant<1e-10 && filtered<1e-10 && filtered_ref<1e-5 && sensor_ok)?0:1;
     }
     if (bench) {
@@ -465,19 +507,38 @@ int main(int argc, char** argv) {
         std::mt19937 rng(seed);
         FixedPattern fp;
         if (prnu>0 || dsnu_e>0) fp=make_pattern(width*h,prnu,dsnu_e,rng);
+        std::array<double,3> eps_c{0,0,0};
+        if (bayer) {
+            auto gg=spectral::make_grid(spec_step);
+            std::vector<double> S = illuminant=="blackbody" ? spectral::spectrum_blackbody(gg,illum_temp)
+                                : illuminant=="flat" ? spectral::spectrum_flat_n(gg)
+                                : spectral::spectrum_mono(gg,illum_mono);
+            eps_c=spectral::channel_electrons_per_sec(gg,S,photons_per_sec);
+        }
         std::vector<uint16_t> img((size_t)width*h);
         uint16_t max_dn=(uint16_t)((1u<<bits)-1u); long long sat=0; double dn_sum=0;
+        double ch_sum[3]={0,0,0}; long long ch_cnt[3]={0,0,0}; long long ch_sat[3]={0,0,0};
         for(int y=0;y<h;++y) {
             double t=frame+y*row;
             double m = tau>0 ? p.filtered_mean(t,exposure,tau) : p.mean(t,exposure);
             double sig_e=sensor.electrons(m,exposure,scene), dk_e=sensor.dark_electrons(exposure);
             for(int x=0;x<width;++x) {
                 size_t idx=(size_t)y*width+x;
-                uint16_t dn = fp.gain.empty() ? sensor.apply_charge(sig_e,dk_e,1.0,0.0,rng)
-                                              : sensor.apply_charge(sig_e,dk_e,fp.gain[idx],fp.dsnu_e[idx],rng);
+                double g = fp.gain.empty() ? 1.0 : fp.gain[idx];
+                double d = fp.gain.empty() ? 0.0 : fp.dsnu_e[idx];
+                double se = sig_e;
+                int ch=1;
+                if (bayer) { ch=bayer_channel(x,y); se = m*scene*exposure*eps_c[ch]; }
+                uint16_t dn = sensor.apply_charge(se,dk_e,g,d,rng);
                 img[(size_t)y*width+x]=dn; dn_sum+=dn; if(dn==max_dn) ++sat;
+                if (bayer) { ch_sum[ch]+=dn; ++ch_cnt[ch]; if(dn==max_dn) ++ch_sat[ch]; }
             }
         }
+        if (bayer)
+            std::fprintf(stderr,"color=bayer illuminant=%s temp=%.9g eps_rgb=%.9g,%.9g,%.9g mean_dn_rgb=%.3f,%.3f,%.3f saturated_rgb=%.4f,%.4f,%.4f%%\n",
+                illuminant.c_str(),illum_temp,eps_c[0],eps_c[1],eps_c[2],
+                ch_cnt[0]?ch_sum[0]/ch_cnt[0]:0,ch_cnt[1]?ch_sum[1]/ch_cnt[1]:0,ch_cnt[2]?ch_sum[2]/ch_cnt[2]:0,
+                ch_cnt[0]?100.0*ch_sat[0]/ch_cnt[0]:0,ch_cnt[1]?100.0*ch_sat[1]/ch_cnt[1]:0,ch_cnt[2]?100.0*ch_sat[2]/ch_cnt[2]:0);
         if (!raw_path.empty()) { // little-endian uint16, row-major, no header
             std::FILE* fp=std::fopen(raw_path.c_str(),"wb"); if(!fp) throw std::runtime_error("cannot open raw16 output");
             for(uint16_t dn: img) { unsigned char b[2]={(unsigned char)(dn&0xff),(unsigned char)(dn>>8)}; std::fwrite(b,1,2,fp); }
