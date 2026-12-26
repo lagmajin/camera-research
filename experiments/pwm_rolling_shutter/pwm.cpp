@@ -112,6 +112,10 @@ struct Sensor {
         return static_cast<uint16_t>(std::min(std::max(dn, 0.0), max_dn));
     }
     double dn_per_e() const { return static_cast<double>((1u << bits) - 1u) / full_well_e; }
+    double step_e() const { return full_well_e / static_cast<double>((1u << bits) - 1u); }
+    // Uniform-rounding quantisation variance (valid only with enough analogue dither).
+    double quant_var_e() const { double s=step_e(); return s*s/12.0; }
+    int max_dn() const { return (int)((1u << bits) - 1u); }
     // Shot noise as Gaussian with sigma=sqrt(e) (Poisson approximation), plus read noise.
     double noisy_electrons(double e, std::mt19937& rng) const {
         if (poisson_shot) {
@@ -181,7 +185,7 @@ int main(int argc, char** argv) {
  try {
     double f=1000, duty=.3, phase=0, row=20e-6, exposure=250e-6, tau=0, frame=0;
     int rows=1080, samples=4096;
-    bool test=false, bench=false, ptc=false, dark_sweep=false, fpn_sweep=false, banding=false;
+    bool test=false, bench=false, ptc=false, dark_sweep=false, fpn_sweep=false, banding=false, quant_sweep=false;
     int ptc_samples=20000, fpn_side=128, fpn_frames=16;
     double prnu=0, dsnu_e=0;
     // Image/sensor mode (opt-in; default CSV-to-stdout behaviour is unchanged).
@@ -196,6 +200,7 @@ int main(int argc, char** argv) {
         if (!std::strcmp(argv[i],"--dark-sweep")) {dark_sweep=true;continue;}
         if (!std::strcmp(argv[i],"--fpn-sweep")) {fpn_sweep=true;continue;}
         if (!std::strcmp(argv[i],"--banding")) {banding=true;continue;}
+        if (!std::strcmp(argv[i],"--quant-sweep")) {quant_sweep=true;continue;}
         if (!std::strcmp(argv[i],"--shot")) {
             if (i+1>=argc) throw std::runtime_error("missing --shot value");
             if (!std::strcmp(argv[++i],"gaussian")) poisson_shot=false;
@@ -341,6 +346,24 @@ int main(int argc, char** argv) {
         }
         sensor_ok = sensor_ok && band_ok;
         std::printf("banding_ok=%d\n",(int)band_ok);
+        // Quantisation: with a perfectly dithered ramp the error variance is step^2/12
+        // exactly; crossover bit depth is where that falls to the read-noise variance.
+        bool quant_ok=true; double worst_q_rel=0;
+        for(int b : {8,10,12,14}) {
+            Sensor qs{4e7,10000,5,b};
+            double g=qs.dn_per_e(), mean=0, m2=0; long long cnt=0;
+            for(double e=0;e<=10000;e+=0.05){ double err=qs.quantize(e)/g-e; mean+=err; m2+=err*err; ++cnt; }
+            mean/=cnt; m2=m2/cnt-mean*mean;
+            double rel=std::abs(m2-qs.quant_var_e())/qs.quant_var_e();
+            worst_q_rel=std::max(worst_q_rel,rel);
+            quant_ok = quant_ok && rel<0.02;
+            std::printf("quant bits=%d ramp_var_e=%.9g expected=%.9g rel=%.4g\n",b,m2,qs.quant_var_e(),rel);
+        }
+        int crossover_bits=-1;
+        for(int b=1;b<=16;++b){ Sensor qs{4e7,10000,5,b}; if(qs.quant_var_e()<=25.0){crossover_bits=b;break;} }
+        quant_ok = quant_ok && crossover_bits==10;
+        sensor_ok = sensor_ok && quant_ok;
+        std::printf("quant_ok=%d crossover_bits=%d worst_rel=%.4g\n",(int)quant_ok,crossover_bits,worst_q_rel);
         return (worst<.001 && periodic<1e-10 && constant<1e-10 && filtered<1e-10 && filtered_ref<1e-5 && sensor_ok)?0:1;
     }
     if (bench) {
@@ -351,6 +374,26 @@ int main(int argc, char** argv) {
         auto end=std::chrono::steady_clock::now();
         double a=std::chrono::duration<double,std::milli>(mid-start).count(),b=std::chrono::duration<double,std::milli>(end-mid).count();
         std::fprintf(stderr,"analytic_ms=%.6f sampled_ms=%.6f speedup=%.2f samples=%d sink=%.6f\n",a,b,b/a,samples,(double)sink); return 0;
+    }
+    if (quant_sweep) {
+        // Bits 1..16 x signal levels. A mid-scale pedestal keeps the e=0 point unclipped
+        // at every depth (measure_ptc subtracts it back out). excess_var_e isolates the
+        // quantisation contribution: var_e - (e + read^2).
+        std::mt19937 rng(seed);
+        std::puts("bits,electrons,step_e,quant_var_e,var_e,expected_var_e,excess_var_e");
+        int crossover=-1;
+        for(int b=1;b<=16;++b){
+            Sensor s=sensor; s.bits=b; s.black_level_dn=0.5*s.max_dn();
+            if (crossover<0 && s.quant_var_e()<=read_noise*read_noise) crossover=b;
+            for(double frac : {0.0,0.01,0.05,0.2,0.5}) {
+                double e=frac*full_well;
+                PtcPoint pt=measure_ptc(s,e,ptc_samples,rng);
+                double expected=e+read_noise*read_noise+s.quant_var_e();
+                std::printf("%d,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g\n",b,e,s.step_e(),s.quant_var_e(),pt.var_e,expected,pt.var_e-e-read_noise*read_noise);
+            }
+        }
+        std::fprintf(stderr,"quant_fit crossover_bits=%d read_noise_e=%.9g full_well_e=%.9g samples=%d\n",crossover,read_noise,full_well,ptc_samples);
+        return 0;
     }
     if (banding) {
         if (row<=0) throw std::runtime_error("--banding requires --row-us > 0");
