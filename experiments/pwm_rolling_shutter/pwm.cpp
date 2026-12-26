@@ -62,19 +62,32 @@ struct Sensor {
         double max_dn = static_cast<double>((1u << bits) - 1u);
         return static_cast<uint16_t>(std::llround(sat / full_well_e * max_dn));
     }
+    double dn_per_e() const { return static_cast<double>((1u << bits) - 1u) / full_well_e; }
     // Shot noise as Gaussian with sigma=sqrt(e) (Poisson approximation), plus read noise.
-    uint16_t apply(double mean, double exposure, double scene, std::mt19937& rng) const {
-        double e = electrons(mean, exposure, scene);
+    double noisy_electrons(double e, std::mt19937& rng) const {
         double sigma = std::sqrt(std::max(e, 0.0) + read_noise_e * read_noise_e);
         std::normal_distribution<double> n(0.0, sigma);
-        return quantize(e + n(rng));
+        return e + n(rng);
+    }
+    uint16_t apply(double mean, double exposure, double scene, std::mt19937& rng) const {
+        return quantize(noisy_electrons(electrons(mean, exposure, scene), rng));
     }
 };
+// Photon-transfer statistics at one true electron level: temporal mean/variance of DN.
+struct PtcPoint { double electrons_in, mean_dn, var_dn, mean_e, var_e; };
+PtcPoint measure_ptc(const Sensor& s, double electrons, int n, std::mt19937& rng) {
+    double sum=0, sumsq=0;
+    for(int i=0;i<n;++i){ double dn=s.quantize(s.noisy_electrons(electrons,rng)); sum+=dn; sumsq+=dn*dn; }
+    double mean=sum/n, var=(sumsq/n-mean*mean)*n/(n-1.0);
+    double g=s.dn_per_e();
+    return {electrons, mean, var, mean/g, var/(g*g)};
+}
 int main(int argc, char** argv) {
  try {
     double f=1000, duty=.3, phase=0, row=20e-6, exposure=250e-6, tau=0, frame=0;
     int rows=1080, samples=4096;
-    bool test=false, bench=false;
+    bool test=false, bench=false, ptc=false;
+    int ptc_samples=20000;
     // Image/sensor mode (opt-in; default CSV-to-stdout behaviour is unchanged).
     std::string pgm_path, raw_path;
     int width=1920, height=0; // height defaults to --rows when unset
@@ -83,6 +96,7 @@ int main(int argc, char** argv) {
     for (int i=1;i<argc;++i) {
         if (!std::strcmp(argv[i],"--test")) {test=true;continue;}
         if (!std::strcmp(argv[i],"--bench")) {bench=true;continue;}
+        if (!std::strcmp(argv[i],"--ptc")) {ptc=true;continue;}
         if (!std::strcmp(argv[i],"--image") || !std::strcmp(argv[i],"--raw16")) {
             if (i+1>=argc) throw std::runtime_error("missing output path");
             if (!std::strcmp(argv[i],"--image")) pgm_path = argv[++i]; else raw_path = argv[++i];
@@ -106,6 +120,7 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(key,"--read-noise-e")) read_noise=v;
         else if (!std::strcmp(key,"--bits") && v>=1 && v<=16 && std::floor(v)==v) bits=(int)v;
         else if (!std::strcmp(key,"--seed") && v>=0 && v<=4294967295.0 && std::floor(v)==v) seed=(unsigned)v;
+        else if (!std::strcmp(key,"--ptc-samples") && v>=100 && v<=10000000 && std::floor(v)==v) ptc_samples=(int)v;
         else throw std::runtime_error("unknown option or invalid count");
     }
     if (f<=0 || duty<0 || duty>1 || row<0 || exposure<=0 || tau<0) throw std::runtime_error("invalid physical parameter");
@@ -145,6 +160,17 @@ int main(int argc, char** argv) {
         double e_est=dn_sum/sn/4095.0*10000;
         sensor_ok = sensor_ok && std::abs(e_est-3000)<30; // ~13 sigma of the mean
         std::printf("sensor_e_full=%.9g sensor_noisy_e_est=%.9g (expected 3000) sensor_ok=%d\n",e_full,e_est,(int)sensor_ok);
+        // Photon transfer: var_e should equal e + read^2 (+ ~0.5 e-^2 quantisation) away from the 0/full-well clips.
+        Sensor ps{4e7,10000,5,12}; std::mt19937 prng(7); bool ptc_ok=true; double worst_var_rel=0;
+        for(double lvl : {100.0,1000.0,5000.0}) {
+            PtcPoint pt=measure_ptc(ps,lvl,100000,prng);
+            double expected=lvl+25.0+0.5, rel=std::abs(pt.var_e-expected)/expected;
+            worst_var_rel=std::max(worst_var_rel,rel);
+            ptc_ok = ptc_ok && rel<0.03 && std::abs(pt.mean_e-lvl)<0.02*lvl;
+            std::printf("ptc e=%.0f mean_e=%.6g var_e=%.6g expected_var=%.6g\n",lvl,pt.mean_e,pt.var_e,expected);
+        }
+        sensor_ok = sensor_ok && ptc_ok;
+        std::printf("ptc_ok=%d worst_var_rel=%.4g\n",(int)ptc_ok,worst_var_rel);
         return (worst<.001 && periodic<1e-10 && constant<1e-10 && filtered<1e-10 && filtered_ref<1e-5 && sensor_ok)?0:1;
     }
     if (bench) {
@@ -155,6 +181,22 @@ int main(int argc, char** argv) {
         auto end=std::chrono::steady_clock::now();
         double a=std::chrono::duration<double,std::milli>(mid-start).count(),b=std::chrono::duration<double,std::milli>(end-mid).count();
         std::fprintf(stderr,"analytic_ms=%.6f sampled_ms=%.6f speedup=%.2f samples=%d sink=%.6f\n",a,b,b/a,samples,(double)sink); return 0;
+    }
+    if (ptc) {
+        // Sweep true electron level (fractions of full well, avoiding the saturation clip) and
+        // fit var_e = slope*mean_e + intercept: slope~1 in electron units, intercept~read^2.
+        std::mt19937 rng(seed);
+        std::puts("electrons_in,mean_dn,var_dn,mean_e,var_e");
+        double sx=0,sy=0,sxx=0,sxy=0; int np=0;
+        for(double frac : {0.0,0.005,0.01,0.02,0.05,0.1,0.2,0.35,0.5,0.65,0.8}) {
+            PtcPoint pt=measure_ptc(sensor,frac*full_well,ptc_samples,rng);
+            std::printf("%.9g,%.9g,%.9g,%.9g,%.9g\n",pt.electrons_in,pt.mean_dn,pt.var_dn,pt.mean_e,pt.var_e);
+            if(frac>=0.01){ sx+=pt.mean_e; sy+=pt.var_e; sxx+=pt.mean_e*pt.mean_e; sxy+=pt.mean_e*pt.var_e; ++np; }
+        }
+        double denom=np*sxx-sx*sx, slope=(np*sxy-sx*sy)/denom, intercept=(sy-slope*sx)/np;
+        std::fprintf(stderr,"ptc_fit slope_e=%.9g intercept_e2=%.9g implied_read_e=%.9g dn_per_e=%.9g samples=%d\n",
+            slope,intercept,std::sqrt(std::max(intercept,0.0)),sensor.dn_per_e(),ptc_samples);
+        return 0;
     }
     if (!pgm_path.empty() || !raw_path.empty()) {
         int h = height>0 ? height : rows;
