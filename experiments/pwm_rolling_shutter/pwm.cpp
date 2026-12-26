@@ -54,6 +54,7 @@ struct Sensor {
     double full_well_e = 10000.0;           // saturation, electrons
     double read_noise_e = 5.0;              // Gaussian read noise, electrons (rms)
     int bits = 12;                          // output depth, 1..16
+    bool poisson_shot = false;              // false: Gaussian sqrt(e) approx; true: exact Poisson
     double electrons(double mean, double exposure, double scene) const {
         return mean * scene * exposure * electrons_per_sec_at_unit;
     }
@@ -65,6 +66,11 @@ struct Sensor {
     double dn_per_e() const { return static_cast<double>((1u << bits) - 1u) / full_well_e; }
     // Shot noise as Gaussian with sigma=sqrt(e) (Poisson approximation), plus read noise.
     double noisy_electrons(double e, std::mt19937& rng) const {
+        if (poisson_shot) {
+            std::poisson_distribution<long long> p(std::llround(std::max(e, 0.0)));
+            std::normal_distribution<double> rn(0.0, read_noise_e);
+            return p(rng) + rn(rng);
+        }
         double sigma = std::sqrt(std::max(e, 0.0) + read_noise_e * read_noise_e);
         std::normal_distribution<double> n(0.0, sigma);
         return e + n(rng);
@@ -92,11 +98,18 @@ int main(int argc, char** argv) {
     std::string pgm_path, raw_path;
     int width=1920, height=0; // height defaults to --rows when unset
     double scene=1.0, eps=4e7, full_well=10000, read_noise=5;
-    int bits=12; unsigned seed=42;
+    int bits=12; unsigned seed=42; bool poisson_shot=false;
     for (int i=1;i<argc;++i) {
         if (!std::strcmp(argv[i],"--test")) {test=true;continue;}
         if (!std::strcmp(argv[i],"--bench")) {bench=true;continue;}
         if (!std::strcmp(argv[i],"--ptc")) {ptc=true;continue;}
+        if (!std::strcmp(argv[i],"--shot")) {
+            if (i+1>=argc) throw std::runtime_error("missing --shot value");
+            if (!std::strcmp(argv[++i],"gaussian")) poisson_shot=false;
+            else if (!std::strcmp(argv[i],"poisson")) poisson_shot=true;
+            else throw std::runtime_error("--shot must be gaussian or poisson");
+            continue;
+        }
         if (!std::strcmp(argv[i],"--image") || !std::strcmp(argv[i],"--raw16")) {
             if (i+1>=argc) throw std::runtime_error("missing output path");
             if (!std::strcmp(argv[i],"--image")) pgm_path = argv[++i]; else raw_path = argv[++i];
@@ -126,6 +139,7 @@ int main(int argc, char** argv) {
     if (f<=0 || duty<0 || duty>1 || row<0 || exposure<=0 || tau<0) throw std::runtime_error("invalid physical parameter");
     if (scene<0 || eps<0 || full_well<=0 || read_noise<0) throw std::runtime_error("invalid sensor parameter");
     Sensor sensor{eps, full_well, read_noise, bits};
+    sensor.poisson_shot = poisson_shot;
     PWM p{f,duty,phase};
     if (test) {
         std::mt19937 rng(42); std::uniform_real_distribution<double> U(0,1);
@@ -171,6 +185,11 @@ int main(int argc, char** argv) {
         }
         sensor_ok = sensor_ok && ptc_ok;
         std::printf("ptc_ok=%d worst_var_rel=%.4g\n",(int)ptc_ok,worst_var_rel);
+        Sensor pois{4e7,10000,5,12,true};
+        PtcPoint pp=measure_ptc(pois,1000.0,100000,prng);
+        bool pois_ok = std::abs(pp.var_e-1025.5)/1025.5<0.03 && std::abs(pp.mean_e-1000)<20;
+        sensor_ok = sensor_ok && pois_ok;
+        std::printf("poisson_ptc mean_e=%.6g var_e=%.6g ok=%d\n",pp.mean_e,pp.var_e,(int)pois_ok);
         return (worst<.001 && periodic<1e-10 && constant<1e-10 && filtered<1e-10 && filtered_ref<1e-5 && sensor_ok)?0:1;
     }
     if (bench) {
