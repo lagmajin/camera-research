@@ -79,11 +79,51 @@ struct Sensor {
         std::normal_distribution<double> n(0.0, sigma);
         return e + n(rng);
     }
+    // Fixed-pattern aware path: PRNU gain multiplies photo-charge, DSNU is a per-pixel
+    // electron offset persistent over time. Shot noise acts on the total expected charge.
+    uint16_t apply_charge(double signal_e, double dark_e, double gain, double dsnu_e, std::mt19937& rng) const {
+        return quantize(noisy_electrons(signal_e * gain + dark_e + dsnu_e, rng));
+    }
     uint16_t apply(double mean, double exposure, double scene, std::mt19937& rng) const {
-        double charge = electrons(mean, exposure, scene) + dark_electrons(exposure);
-        return quantize(noisy_electrons(charge, rng));
+        return apply_charge(electrons(mean, exposure, scene), dark_electrons(exposure), 1.0, 0.0, rng);
     }
 };
+// Per-pixel fixed pattern, drawn once and held fixed for the whole run (one sensor instance).
+struct FixedPattern {
+    std::vector<double> gain;    // 1 + N(0, prnu)
+    std::vector<double> dsnu_e;  // N(0, dsnu_e_rms)
+};
+FixedPattern make_pattern(int n, double prnu, double dsnu_e_rms, std::mt19937& rng) {
+    FixedPattern fp;
+    fp.gain.resize(n); fp.dsnu_e.resize(n);
+    std::normal_distribution<double> g(0.0, prnu), d(0.0, dsnu_e_rms);
+    for(int i=0;i<n;++i){ fp.gain[i]=std::max(1.0+g(rng),0.0); fp.dsnu_e[i]=d(rng); }
+    return fp;
+}
+// Temporal/spatial separation at one uniform signal level (EMVA-style):
+// temporal_var_e = mean over pixels of per-pixel temporal variance (shot+read+quantisation);
+// fpn_var_e = spatial variance of per-pixel temporal means, corrected by -temporal_var/nframes.
+struct FpnStats { double mean_e, temporal_var_e, spatial_var_means_e, fpn_var_e; };
+FpnStats simulate_fpn(const Sensor& s, const FixedPattern& fp, double signal_e, int nframes, std::mt19937& rng) {
+    int n=(int)fp.gain.size();
+    std::vector<double> sum(n,0.0), sumsq(n,0.0);
+    double g=s.dn_per_e(), dark=0.0; // signal-only levels; fold any dark charge into signal_e
+    for(int f=0;f<nframes;++f)
+        for(int i=0;i<n;++i){
+            double e=(s.apply_charge(signal_e,dark,fp.gain[i],fp.dsnu_e[i],rng)-s.black_level_dn)/g;
+            sum[i]+=e; sumsq[i]+=e*e;
+        }
+    double temporal=0, mean_e=0;
+    std::vector<double> pmean(n);
+    for(int i=0;i<n;++i){
+        double m=sum[i]/nframes; pmean[i]=m; mean_e+=m;
+        temporal+=(sumsq[i]/nframes-m*m)*nframes/(nframes-1.0);
+    }
+    mean_e/=n; temporal/=n;
+    double spatial=0; for(double m:pmean) spatial+=(m-mean_e)*(m-mean_e);
+    spatial/= (n-1.0);
+    return {mean_e, temporal, spatial, spatial-temporal/nframes};
+}
 // Photon-transfer statistics at one true electron level: temporal mean/variance of DN.
 struct PtcPoint { double electrons_in, mean_dn, var_dn, mean_e, var_e; };
 PtcPoint measure_ptc(const Sensor& s, double electrons, int n, std::mt19937& rng) {
@@ -97,8 +137,9 @@ int main(int argc, char** argv) {
  try {
     double f=1000, duty=.3, phase=0, row=20e-6, exposure=250e-6, tau=0, frame=0;
     int rows=1080, samples=4096;
-    bool test=false, bench=false, ptc=false, dark_sweep=false;
-    int ptc_samples=20000;
+    bool test=false, bench=false, ptc=false, dark_sweep=false, fpn_sweep=false;
+    int ptc_samples=20000, fpn_side=128, fpn_frames=16;
+    double prnu=0, dsnu_e=0;
     // Image/sensor mode (opt-in; default CSV-to-stdout behaviour is unchanged).
     std::string pgm_path, raw_path;
     int width=1920, height=0; // height defaults to --rows when unset
@@ -109,6 +150,7 @@ int main(int argc, char** argv) {
         if (!std::strcmp(argv[i],"--bench")) {bench=true;continue;}
         if (!std::strcmp(argv[i],"--ptc")) {ptc=true;continue;}
         if (!std::strcmp(argv[i],"--dark-sweep")) {dark_sweep=true;continue;}
+        if (!std::strcmp(argv[i],"--fpn-sweep")) {fpn_sweep=true;continue;}
         if (!std::strcmp(argv[i],"--shot")) {
             if (i+1>=argc) throw std::runtime_error("missing --shot value");
             if (!std::strcmp(argv[++i],"gaussian")) poisson_shot=false;
@@ -138,6 +180,10 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(key,"--full-well-e")) full_well=v;
         else if (!std::strcmp(key,"--read-noise-e")) read_noise=v;
         else if (!std::strcmp(key,"--dark-eps")) dark_eps=v;
+        else if (!std::strcmp(key,"--prnu")) prnu=v;
+        else if (!std::strcmp(key,"--dsnu-e")) dsnu_e=v;
+        else if (!std::strcmp(key,"--fpn-side") && v>=8 && v<=2048 && std::floor(v)==v) fpn_side=(int)v;
+        else if (!std::strcmp(key,"--fpn-frames") && v>=2 && v<=1000 && std::floor(v)==v) fpn_frames=(int)v;
         else if (!std::strcmp(key,"--black-dn") && std::floor(v)==v) black_dn=v;
         else if (!std::strcmp(key,"--bits") && v>=1 && v<=16 && std::floor(v)==v) bits=(int)v;
         else if (!std::strcmp(key,"--seed") && v>=0 && v<=4294967295.0 && std::floor(v)==v) seed=(unsigned)v;
@@ -145,7 +191,7 @@ int main(int argc, char** argv) {
         else throw std::runtime_error("unknown option or invalid count");
     }
     if (f<=0 || duty<0 || duty>1 || row<0 || exposure<=0 || tau<0) throw std::runtime_error("invalid physical parameter");
-    if (scene<0 || eps<0 || full_well<=0 || read_noise<0 || dark_eps<0 || black_dn<0 || black_dn>=(1<<bits)) throw std::runtime_error("invalid sensor parameter");
+    if (scene<0 || eps<0 || full_well<=0 || read_noise<0 || dark_eps<0 || black_dn<0 || black_dn>=(1<<bits) || prnu<0 || dsnu_e<0) throw std::runtime_error("invalid sensor parameter");
     Sensor sensor{eps, full_well, read_noise, bits};
     sensor.poisson_shot = poisson_shot;
     sensor.dark_e_per_sec = dark_eps;
@@ -213,6 +259,18 @@ int main(int argc, char** argv) {
         dark_ok = dark_ok && dp0.var_e<15; // clipped half-normal, NOT read^2=25
         sensor_ok = sensor_ok && dark_ok;
         std::printf("dark_ptc pedestal mean_e=%.6g var_e=%.6g no_pedestal_t0_var=%.6g ok=%d\n",dp.mean_e,dp.var_e,dp0.var_e,(int)dark_ok);
+        // Fixed pattern: temporal variance must stay at shot+read level while the
+        // corrected spatial (FPN) variance recovers (prnu*e)^2 + dsnu^2.
+        Sensor fs{4e7,10000,5,12}; fs.black_level_dn=256;
+        std::mt19937 frng(99);
+        FixedPattern fp=make_pattern(128*128,0.02,10.0,frng);
+        FpnStats fst=simulate_fpn(fs,fp,5000.0,16,frng);
+        double fpn_expected=100.0*100.0+100.0; // (0.02*5000)^2 + 10^2
+        bool fpn_ok = std::abs(fst.fpn_var_e-fpn_expected)/fpn_expected<0.08
+            && std::abs(fst.temporal_var_e-5025.5)/5025.5<0.05
+            && std::abs(fst.mean_e-5000)<25;
+        sensor_ok = sensor_ok && fpn_ok;
+        std::printf("fpn mean_e=%.6g temporal_var=%.6g fpn_var=%.6g expected_fpn=%.6g ok=%d\n",fst.mean_e,fst.temporal_var_e,fst.fpn_var_e,fpn_expected,(int)fpn_ok);
         return (worst<.001 && periodic<1e-10 && constant<1e-10 && filtered<1e-10 && filtered_ref<1e-5 && sensor_ok)?0:1;
     }
     if (bench) {
@@ -223,6 +281,22 @@ int main(int argc, char** argv) {
         auto end=std::chrono::steady_clock::now();
         double a=std::chrono::duration<double,std::milli>(mid-start).count(),b=std::chrono::duration<double,std::milli>(end-mid).count();
         std::fprintf(stderr,"analytic_ms=%.6f sampled_ms=%.6f speedup=%.2f samples=%d sink=%.6f\n",a,b,b/a,samples,(double)sink); return 0;
+    }
+    if (fpn_sweep) {
+        std::mt19937 rng(seed);
+        FixedPattern fp=make_pattern(fpn_side*fpn_side,prnu,dsnu_e,rng);
+        std::puts("signal_e,mean_e,temporal_var_e,spatial_var_means_e,fpn_var_e");
+        double sx=0,sy=0,sxx=0,sxy=0; int np=0;
+        for(double frac : {0.01,0.02,0.05,0.1,0.2,0.35,0.5,0.65,0.8}) {
+            FpnStats st=simulate_fpn(sensor,fp,frac*full_well,fpn_frames,rng);
+            std::printf("%.9g,%.9g,%.9g,%.9g,%.9g\n",frac*full_well,st.mean_e,st.temporal_var_e,st.spatial_var_means_e,st.fpn_var_e);
+            double x=st.mean_e*st.mean_e;
+            sx+=x; sy+=st.fpn_var_e; sxx+=x*x; sxy+=x*st.fpn_var_e; ++np;
+        }
+        double denom=np*sxx-sx*sx, slope=(np*sxy-sx*sy)/denom, intercept=(sy-slope*sx)/np;
+        std::fprintf(stderr,"fpn_fit prnu=%.9g dsnu_e=%.9g (set prnu=%.9g dsnu_e=%.9g) side=%d frames=%d\n",
+            std::sqrt(std::max(slope,0.0)),std::sqrt(std::max(intercept,0.0)),prnu,dsnu_e,fpn_side,fpn_frames);
+        return 0;
     }
     if (dark_sweep) {
         // Darkness only: charge = dark rate x exposure. mean_e slope = dark rate;
@@ -260,13 +334,18 @@ int main(int argc, char** argv) {
         int h = height>0 ? height : rows;
         if ((long long)width*h > 100000000LL) throw std::runtime_error("image too large");
         std::mt19937 rng(seed);
+        FixedPattern fp;
+        if (prnu>0 || dsnu_e>0) fp=make_pattern(width*h,prnu,dsnu_e,rng);
         std::vector<uint16_t> img((size_t)width*h);
         uint16_t max_dn=(uint16_t)((1u<<bits)-1u); long long sat=0; double dn_sum=0;
         for(int y=0;y<h;++y) {
             double t=frame+y*row;
             double m = tau>0 ? p.filtered_mean(t,exposure,tau) : p.mean(t,exposure);
+            double sig_e=sensor.electrons(m,exposure,scene), dk_e=sensor.dark_electrons(exposure);
             for(int x=0;x<width;++x) {
-                uint16_t dn=sensor.apply(m,exposure,scene,rng);
+                size_t idx=(size_t)y*width+x;
+                uint16_t dn = fp.gain.empty() ? sensor.apply_charge(sig_e,dk_e,1.0,0.0,rng)
+                                              : sensor.apply_charge(sig_e,dk_e,fp.gain[idx],fp.dsnu_e[idx],rng);
                 img[(size_t)y*width+x]=dn; dn_sum+=dn; if(dn==max_dn) ++sat;
             }
         }
