@@ -1,0 +1,6 @@
+cmake_minimum_required(VERSION 3.16)
+project(camera_spectral LANGUAGES CXX)
+add_executable(camera_spectral spectral.cpp)
+target_compile_features(camera_spectral PRIVATE cxx_std_17)
+enable_testing()
+add_test(NAME camera_spectral_validation COMMAND camera_spectral --test)
