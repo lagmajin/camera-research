@@ -62,6 +62,7 @@ CSVの各行は行番号、露光開始時刻（µs）、理想矩形波の時�
 | --psf-sigma-px | gaussianモードのPSF標準偏差 [画素] | 1.0 |
 | --ca | 横色収差（lateral CA）の強さ。R を (1+ca)、B を (1-ca)、G=1 の半径方向倍率で中心まわりにワープ（0=オフ） | 0 |
 | --diffraction-report | Issue #2 波動光学: 円形瞳 FFT 回折 PSF の Airy 第一暗環検証と F1.4–F22 の 2.44λN 表を stdout に出力（計測モード、要約は stderr） | なし |
+| --spike-report | Issue #2/Starburst: 多角形絞り（4/6/8辺）の FFT 回折光条と光条数則・十字スパイク比を stdout に出力（計測モード） | なし |
 
 理想矩形波の時間積分は完全周期の積分と端の積分を足す。位相を含むため負の時刻にも対応する。残光はPWM入力に対する単一時定数の一次遅れを周期定常状態で解いた簡略モデル。`--tau-us 0` は残光なし。LEDと蛍光体の実測モデルではない。
 
@@ -308,6 +309,32 @@ Airy の第一暗環は角度半径 1.22λ/D、センサ面で直径 2.44λN（N
 ```
 
 Issue #2 の残り（このコミットでは Issue を閉じない）: 複素瞳への**波面収差係数**、**多角形絞りと回折光条/Starburst**、複数波長（広帯域）、MTF と格子解像度ごとの総光量誤差・計算時間、そして FFT で得た PSF の画像経路（`--psf` 畳み込み）への統合。円形・単色・収差なしの解析 Airy 解検証が、それらの基準になる。
+
+### 多角形絞りと回折光条（Diffraction Spike / Starburst、Issue #2 続き）
+
+`--spike-report` は、正多角形の絞り瞳（`polygon_pupil`: 辺法線角 α_i・アポセム a=R cos(π/N) の動径境界で瞳内外を判定）を `fft2` で FFT し、フラウンホーファ回折 PSF を求める。直線の絞り辺はその辺に**垂直な方向**へ回折光を 180°対向する2本の光条として伸ばす。羽根が N 枚の場合、**偶数 N では対向する平行な辺の光条が重なって N 本**、**奇数 N では対向辺がなく重ならないため 2N 本**に見える（7枚→14）。写真・望遠鏡の Starburst/Spike の標準的な説明で、4本の支持羽根や正方形絞りで十字、6枚絞りで6条などに対応する。
+
+軸水平/垂直の正方形（4辺）瞳の FFT は x/y の sinc² 積で、軸上に強い十字光条が出る。512²・外接半径32 sample・高周波 annulus（12〜128 bin）・±15° ウェッジで軸/斜め隙間の per-pixel PSF エネルギー比を測ると、決定論的・rng なしで **cross_ratio=25.0**（4/6/8辺の予測光条数 4/6/8、瞳サンプル 2116/2680/2916、flux 5.55e8/7.03e8/7.64e8）。`--test` に `spike_ok` を固定（正方形・光条数4・open>0・cross_ratio>3。ウェッジ/annulus 依存の定性比なので閾値は緩く、実測 25 に対して十分な余裕を持たせる）。
+
+注意: **Anamorphic Flare**（横長の青い光条・ゴースト）はシリンドリカル/アナモルフィック光学の迷光・レンズ内反射であり、虹彩絞りの回折 Spike とは別原因。ゴースト/ベール/ハレーションは Flare/Ghost 系（Issue #9 の反射経路・寄与上界省略）として、PSF 加算・多重反射モデルで別途扱う。
+
+```sh
+./pwm --spike-report   # 4/6/8辺の FFT 光条・予測光条数・flux・十字比（stdout）、要約 stderr
+./pwm --test          # spike_ok=1
+```
+
+Issue #2 の残り（Airy 円形コア・多角形光条ともに Issue は閉じない）: 複素瞳への波面収差、広帯域多波長、MTF・格子解像度ごとの誤差/計算時間、FFT PSF の画像経路（`--psf`）への統合、Anamorphic/Flare 系。
+
+参考・出典（ネット検索で確認）:
+
+- [Diffraction spike — Wikipedia](https://en.wikipedia.org/wiki/Diffraction_spike)
+- [The Physics Behind Sunbursts and Focusing Photos — PhotoShelter](https://go.photoshelter.com/photographers/blog/the-physics-behind-sunbursts-and-how-it-can-help-you-focus-your-photos/)
+- [Diffraction spikes: why stars have points — Photonica](https://www.photonica.io/glossary/diffraction-spikes)
+- [Diffraction Spikes: Why Stars Have Spikes in Telescope Photos — davidastro](https://davidastro.com/blogs/light-decoded/understanding-diffraction-spikes)
+- [Fraunhofer Diffraction from a Square Aperture (UW Optics I lecture PDF)](https://faculty.washington.edu/seattle/gis129/575%20copy/pdf/diffraction%201.pdf)
+- [Fraunhofer diffraction at straight-edged apertures (JOSA 69-5-765)](https://opg.optica.org/josa/abstract.cfm?uri=josa-69-5-765)
+- [What is the difference between Diffraction Spikes and Lens Flare? — Photo StackExchange](https://photo.stackexchange.com/questions/113534/what-is-the-difference-between-diffraction-spikes-and-lens-flare)
+- [Anamorphic Flare: Horizontal Streaks and Ghosts — Pro Gear DB](https://new-cinema.com/en/glossary/lens/anamorphic-flare/)
 
 ## 実験記録
 

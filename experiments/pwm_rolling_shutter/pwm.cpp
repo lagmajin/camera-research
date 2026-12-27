@@ -371,6 +371,73 @@ AiryResult airy_diffraction(int n, int a_px) {
     }
     return res;
 }
+// ---- Polygonal aperture diffraction spikes (Issue #2 continued; Starburst/Spikes) ----
+// Regular N-gon complex pupil, circumradius R samples, amplitude 1 inside / 0 outside.
+// Edge normals at alpha_i = rotation + i*2pi/N, apothem a=R cos(pi/N); a ray at angle th
+// meets the nearest edge at r_boundary = a / cos(delta), delta to the closest normal.
+std::vector<std::complex<double>> polygon_pupil(int n, int radius_px, int sides, double rotation) {
+    const double PI=std::acos(-1.0);
+    std::vector<std::complex<double>> p((size_t)n*n, {0.0,0.0});
+    double cc=(n-1)*0.5;
+    double apothem=radius_px*std::cos(PI/sides);
+    double sector=2.0*PI/sides;
+    for(int y=0;y<n;++y) for(int x=0;x<n;++x){
+        double dx=x-cc, dy=y-cc, r=std::sqrt(dx*dx+dy*dy);
+        if(r<1e-9){ p[(size_t)y*n+x]={1.0,0.0}; continue; }
+        double th=std::atan2(dy,dx); if(th<0) th+=2*PI;
+        double kd=std::round((th-rotation)/sector);
+        double alpha=rotation+kd*sector; // closest edge-normal angle
+        double delta=th-alpha;
+        while(delta> PI) delta-=2*PI;
+        while(delta<-PI) delta+=2*PI;
+        double c=std::cos(delta);
+        if(c>0.0 && r<=apothem/c) p[(size_t)y*n+x]={1.0,0.0};
+    }
+    return p;
+}
+struct SpikeResult {
+    double cross_ratio=0, flux=0; long long open_count=0;
+    int predicted_rays=0; bool found=false;
+};
+// FFT a polygon pupil and measure diffraction-spike energy. For an axis-aligned 4-edge
+// (square) aperture the edge normals are the x/y axes, so the Fraunhofer pattern is a
+// sinc^2*sinc^2 cross: compare per-pixel PSF energy in wedges around the 0/90/180/270 deg
+// spike axes vs the 45/135/... diagonal gaps, over an annulus outside the central lobe.
+// cross_ratio is square/cross-specific; other blade counts should use predicted_rays/flux.
+SpikeResult spike_diffraction(int n, int radius_px, int sides, double rotation) {
+    SpikeResult res;
+    auto pupil=polygon_pupil(n,radius_px,sides,rotation);
+    for(const auto& z:pupil) if(z.real()!=0.0) ++res.open_count;
+    auto F=fft2(pupil,n);
+    const double PI=std::acos(-1.0);
+    const int r_lo=12, r_hi=n/4;
+    const double wedge=15.0*PI/180.0;
+    double axis_sum=0, gap_sum=0; long long axis_n=0, gap_n=0;
+    auto angdist=[&](double a,double b){ double d=std::fmod(std::abs(a-b),2*PI); return d>PI?2*PI-d:d; };
+    for(int y=0;y<n;++y) for(int x=0;x<n;++x){
+        const auto& v=F[(size_t)y*n+x];
+        double I=v.real()*v.real()+v.imag()*v.imag();
+        res.flux+=I;
+        int fy=y<n/2?y:y-n, fx=x<n/2?x:x-n;
+        double r=std::sqrt((double)fx*fx+(double)fy*fy);
+        if(r<r_lo || r>r_hi) continue;
+        double th=std::atan2((double)fy,(double)fx); if(th<0) th+=2*PI;
+        double dAxis=1e9, dDiag=1e9;
+        for(int k=0;k<4;++k){
+            dAxis=std::min(dAxis, angdist(th, k*PI/2));
+            dDiag=std::min(dDiag, angdist(th, PI/4.0+k*PI/2));
+        }
+        if(dAxis<wedge){ axis_sum+=I; ++axis_n; }
+        else if(dDiag<wedge){ gap_sum+=I; ++gap_n; }
+    }
+    double axis_pp = axis_n? axis_sum/(double)axis_n : 0.0;
+    double gap_pp  = gap_n?  gap_sum/(double)gap_n  : 0.0;
+    res.cross_ratio = gap_pp>0 ? axis_pp/gap_pp : 0.0;
+    // Even N: opposite parallel edge pairs overlap -> N visible rays; odd N: 2N (no parallels).
+    res.predicted_rays = (sides%2==0) ? sides : 2*sides;
+    res.found = axis_n>0 && gap_n>0 && res.cross_ratio>0.0;
+    return res;
+}
 std::array<double,3> illuminant_eps(const std::string& illuminant, double temp, double mono_nm, double photons, double step) {
     auto gg=spectral::make_grid(step);
     std::vector<double> S = illuminant=="blackbody" ? spectral::spectrum_blackbody(gg,temp)
@@ -492,9 +559,11 @@ int main(int argc, char** argv) {
     std::string psf_mode="none"; double f_number=2.8, pixel_pitch_um=1.0, psf_sigma_px=1.0;
     double ca_strength=0.0; // lateral chromatic aberration: fractional radial R/B magnification
     bool diffraction_report=false; // Issue #2: FFT circular-aperture Airy diffraction report
+    bool spike_report=false; // Issue #2: polygonal aperture diffraction spikes / Starburst report
     for (int i=1;i<argc;++i) {
         if (!std::strcmp(argv[i],"--test")) {test=true;continue;}
         if (!std::strcmp(argv[i],"--diffraction-report")) {diffraction_report=true;continue;}
+        if (!std::strcmp(argv[i],"--spike-report")) {spike_report=true;continue;}
         if (!std::strcmp(argv[i],"--bench")) {bench=true;continue;}
         if (!std::strcmp(argv[i],"--ptc")) {ptc=true;continue;}
         if (!std::strcmp(argv[i],"--dark-sweep")) {dark_sweep=true;continue;}
@@ -918,6 +987,18 @@ int main(int argc, char** argv) {
         }
         sensor_ok = sensor_ok && wave_ok;
         std::printf("wave_ok=%d\n",(int)wave_ok);
+        // Polygonal aperture diffraction spikes (Issue #2 / Starburst): an axis-aligned square
+        // pupil FFT is sinc^2*sinc^2 with a bright cross along the edge-normal (x/y) axes;
+        // axis wedge PSF energy must dominate the 45 deg diagonal gaps over a high-freq annulus.
+        bool spike_ok=true;
+        {
+            SpikeResult s=spike_diffraction(512,32,4,0.0);
+            spike_ok = s.found && s.open_count>0 && s.predicted_rays==4 && s.cross_ratio>3.0;
+            std::printf("spikeopt square rays=%d open=%lld cross_ratio=%.4g spike_ok=%d\n",
+                s.predicted_rays,s.open_count,s.cross_ratio,(int)spike_ok);
+        }
+        sensor_ok = sensor_ok && spike_ok;
+        std::printf("spike_ok=%d\n",(int)spike_ok);
         return (worst<.001 && periodic<1e-10 && constant<1e-10 && filtered<1e-10 && filtered_ref<1e-5 && sensor_ok)?0:1;
     }
     if (bench) {
@@ -995,6 +1076,24 @@ int main(int argc, char** argv) {
         }
         std::fprintf(stderr,"diffraction_report ring_px=%.3g pred_px=%.3g ring_rel=%.4g parseval_rel=%.3g found=%d\n",
             a.r_min_px,a.r_pred_px,ring_rel,flux_rel,(int)a.found);
+        return 0;
+    }
+    if (spike_report) {
+        // Issue #2 / Starburst: polygonal-aperture Fraunhofer diffraction spikes.
+        // Each straight blade edge yields a streak perpendicular to it; opposite parallel
+        // edges overlap for even N -> N visible rays, while odd N has no parallels -> 2N rays.
+        const int SN=512, SR=32;
+        std::puts("sides,predicted_visible_rays,open_pupil_samples,flux,cross_spike_ratio_square");
+        double square_ratio=0.0;
+        for(int sides : {4,6,8}){
+            SpikeResult s=spike_diffraction(SN,SR,sides,0.0);
+            if(sides==4) square_ratio=s.cross_ratio;
+            std::string ratio = (sides==4) ? std::to_string(s.cross_ratio) : std::string("n/a");
+            std::printf("%d,%d,%lld,%.6g,%s\n",sides,s.predicted_rays,s.open_count,s.flux,ratio.c_str());
+        }
+        std::fprintf(stderr,"spike_report rule: even blades N -> N overlapping rays; odd N -> 2N rays (7->14). "
+            "square FFT cross_spike_ratio=%.3g (axis vs diagonal gap per-pixel PSF energy, annulus 12..128 bins)\n",
+            square_ratio);
         return 0;
     }
     if (banding) {
