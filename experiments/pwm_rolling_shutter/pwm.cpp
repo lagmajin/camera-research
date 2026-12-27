@@ -133,12 +133,19 @@ int patch_index(int x,int y,int w,int h){
     return row*3+col;
 }
 struct WbFailure {
-    std::array<double,3> gains_gw, gains_ideal, neutral_after_gw;
-    double spread_pct;
+    std::array<double,3> gains_gw, gains_ideal, gains_sog, gains_ge;
+    std::array<double,3> neutral_after_gw, neutral_after_sog, neutral_after_ge;
+    double spread_pct, spread_sog_pct, spread_ge_pct;
 };
-// Electron-domain scene simulation: mosaic -> demosaic -> gray-world vs neutral-patch gains.
-// Interior pixels only (2 px margin) so border clamp effects do not pollute the metrics.
-WbFailure simulate_wb_failure(const std::array<double,3>& eps_c, double exposure, int w, int h, bool colored) {
+// Forward declarations (defined below evaluate_wb_methods).
+std::array<double,3> gains_from_estimate(const std::array<double,3>& est);
+std::array<double,3> shades_estimate(const std::vector<std::array<double,3>>& rgb, double p=4.0);
+std::array<double,3> grayedge_estimate(const std::vector<std::array<double,3>>& rgb, int w, int h);
+double spread_pct_of(const std::array<double,3>& v);
+// Electron-domain scene simulation: mosaic -> demosaic -> gray-world / shades-of-gray /
+// gray-edge, then compare the residual spread of the neutral patches against the
+// ideal (neutral-patch) gains.
+WbFailure evaluate_wb_methods(const std::array<double,3>& eps_c, double exposure, int w, int h, bool colored) {
     std::vector<double> mos((size_t)w*h);
     for(int y=0;y<h;++y) for(int x=0;x<w;++x){
         int ch=bayer_channel(x,y);
@@ -151,20 +158,66 @@ WbFailure simulate_wb_failure(const std::array<double,3>& eps_c, double exposure
         all_in.push_back(rgb[(size_t)y*w+x]);
         if (patch_index(x,y,w,h)==0) neu_in.push_back(rgb[(size_t)y*w+x]);
     }
+    // Neutral-patch means (the ideal target after any method's gains should match these).
+    std::array<double,3> neu_mean{0,0,0};
+    for(auto& p:neu_in) for(int c=0;c<3;++c) neu_mean[c]+=p[c];
+    for(int c=0;c<3;++c) neu_mean[c]/=(double)neu_in.size();
     WbFailure out;
     out.gains_gw=wb_auto_gains(all_in);
     out.gains_ideal=wb_auto_gains(neu_in);
-    out.neutral_after_gw={0,0,0};
-    for(auto& p:neu_in) for(int c=0;c<3;++c) out.neutral_after_gw[c]+=p[c]*out.gains_gw[c];
-    for(int c=0;c<3;++c) out.neutral_after_gw[c]/=(double)neu_in.size();
-    double mx=*std::max_element(out.neutral_after_gw.begin(),out.neutral_after_gw.end());
-    double mn=*std::min_element(out.neutral_after_gw.begin(),out.neutral_after_gw.end());
-    double mean=(out.neutral_after_gw[0]+out.neutral_after_gw[1]+out.neutral_after_gw[2])/3.0;
-    out.spread_pct = mean>0 ? 100.0*(mx-mn)/mean : 0.0;
+    out.gains_sog=gains_from_estimate(shades_estimate(all_in));
+    out.gains_ge=gains_from_estimate(grayedge_estimate(rgb,w,h));
+    auto neutral_after=[&](const std::array<double,3>& g){ std::array<double,3> r; for(int c=0;c<3;++c) r[c]=neu_mean[c]*g[c]; return r; };
+    out.neutral_after_gw=neutral_after(out.gains_gw);
+    out.neutral_after_sog=neutral_after(out.gains_sog);
+    out.neutral_after_ge=neutral_after(out.gains_ge);
+    out.spread_pct = spread_pct_of(out.neutral_after_gw);
+    out.spread_sog_pct = spread_pct_of(out.neutral_after_sog);
+    out.spread_ge_pct = spread_pct_of(out.neutral_after_ge);
     return out;
+}
+// Illuminant estimators -> gains. gains_from_estimate normalises so the three
+// channel estimates land on their common mean; a degenerate (all-zero) estimate
+// falls back to unit gains.
+std::array<double,3> gains_from_estimate(const std::array<double,3>& est) {
+    double target=(est[0]+est[1]+est[2])/3.0;
+    std::array<double,3> g{1,1,1};
+    if (!(target>0)) return g;
+    for(int c=0;c<3;++c) if(est[c]>0) g[c]=target/est[c];
+    return g;
+}
+std::array<double,3> shades_estimate(const std::vector<std::array<double,3>>& rgb, double p) {
+    std::array<double,3> acc{0,0,0};
+    for(auto& px:rgb) for(int c=0;c<3;++c) acc[c]+=std::pow(std::abs(px[c]),p);
+    for(int c=0;c<3;++c) acc[c]=std::pow(acc[c]/(double)rgb.size(),1.0/p);
+    return acc;
+}
+std::array<double,3> grayedge_estimate(const std::vector<std::array<double,3>>& rgb, int w, int h) {
+    // First-order Gray-Edge (Minkowski p=1): per-channel illuminant estimate is the
+    // mean absolute adjacent-pixel difference (right + lower neighbours), interior
+    // only (2 px margin). A textureless image yields a zero gradient and hence a zero
+    // estimate; gains_from_estimate then falls back to unit gains (no white balance).
+    std::array<double,3> acc{0,0,0};
+    long long cnt=0;
+    for(int y=2;y<h-2;++y) for(int x=2;x<w-2;++x){
+        auto& o=rgb[(size_t)y*w+x];
+        for(int c=0;c<3;++c){
+            acc[c]+=std::abs(o[c]-rgb[(size_t)y*w+x+1][c]);
+            acc[c]+=std::abs(o[c]-rgb[(size_t)(y+1)*w+x][c]);
+        }
+        cnt+=2;
+    }
+    std::array<double,3> est{0,0,0};
+    if(cnt>0) for(int c=0;c<3;++c) est[c]=acc[c]/(double)cnt;
+    return est;
 }
 void apply_wb(std::vector<std::array<double,3>>& rgb, const std::array<double,3>& gains, double max_dn) {
     for(auto& p:rgb) for(int c=0;c<3;++c) p[c]=std::min(std::max(p[c]*gains[c],0.0),max_dn);
+}
+double spread_pct_of(const std::array<double,3>& v) {
+    double mx=*std::max_element(v.begin(),v.end()), mn=*std::min_element(v.begin(),v.end());
+    double mean=(v[0]+v[1]+v[2])/3.0;
+    return mean>0 ? 100.0*(mx-mn)/mean : 0.0;
 }
 std::array<double,3> illuminant_eps(const std::string& illuminant, double temp, double mono_nm, double photons, double step) {
     auto gg=spectral::make_grid(step);
@@ -304,8 +357,8 @@ int main(int argc, char** argv) {
         if (!std::strcmp(argv[i],"--wb")) {
             if (i+1>=argc) throw std::runtime_error("missing --wb value");
             const char* val=argv[++i];
-            if (!std::strcmp(val,"auto")||!std::strcmp(val,"manual")||!std::strcmp(val,"none")) wb_mode=val;
-            else throw std::runtime_error("--wb must be auto, manual or none");
+            if (!std::strcmp(val,"auto")||!std::strcmp(val,"manual")||!std::strcmp(val,"none")||!std::strcmp(val,"shades")||!std::strcmp(val,"grayedge")) wb_mode=val;
+            else throw std::runtime_error("--wb must be auto, manual, none, shades or grayedge");
             continue;
         }
         if (!std::strcmp(argv[i],"--quant-sweep")) {quant_sweep=true;continue;}
@@ -584,8 +637,8 @@ int main(int argc, char** argv) {
         bool wbf_ok=true;
         {
             auto eps_c=illuminant_eps("blackbody",6500,550,1e8,5.0);
-            auto colored=simulate_wb_failure(eps_c,250e-6,128,128,true);
-            auto uniform=simulate_wb_failure(eps_c,250e-6,128,128,false);
+            auto colored=evaluate_wb_methods(eps_c,250e-6,128,128,true);
+            auto uniform=evaluate_wb_methods(eps_c,250e-6,128,128,false);
             wbf_ok = wbf_ok && uniform.spread_pct<0.01
                 && colored.spread_pct>15.0 && colored.spread_pct<35.0
                 && std::abs(uniform.gains_gw[2]-uniform.gains_ideal[2])/uniform.gains_ideal[2]<1e-9;
@@ -594,6 +647,33 @@ int main(int argc, char** argv) {
         }
         sensor_ok = sensor_ok && wbf_ok;
         std::printf("wb_failure_ok=%d\n",(int)wbf_ok);
+        // Estimator comparison on the coloured patch scene and the uniform control.
+        // Gray-world and shades-of-gray recover the ideal (neutral-patch) gains on the
+        // uniform control (<1% residual); on the coloured chart gray-world leaves a
+        // 15..25% residual and shades-of-gray (Minkowski p=4) cuts it to 8..15%.
+        // First-order gray-edge is edge based: it needs textured scenes whose edges
+        // average to achromatic. These flat synthetic charts violate that, so its
+        // failure is characterised here rather than asserted as a win -- on the
+        // coloured Mondrian the chromatic patch borders bias it past gray-world
+        // (ge>gw, measured ~76% vs ~20%), and on the textureless uniform control the
+        // gradient is zero so the estimate is degenerate and it does not recover the
+        // gains (uniform ge residual stays large, unit-gain fallback).
+        bool est_ok=true;
+        {
+            auto eps_c=illuminant_eps("blackbody",6500,550,1e8,5.0);
+            auto colored=evaluate_wb_methods(eps_c,250e-6,128,128,true);
+            auto uniform=evaluate_wb_methods(eps_c,250e-6,128,128,false);
+            est_ok = est_ok && uniform.spread_pct<1.0 && uniform.spread_sog_pct<1.0
+                && colored.spread_pct>15.0 && colored.spread_pct<25.0
+                && colored.spread_sog_pct>8.0 && colored.spread_sog_pct<15.0
+                && colored.spread_ge_pct>colored.spread_pct
+                && uniform.spread_ge_pct>1.0;
+            std::printf("estimator colored gw=%.4g sog=%.4g ge=%.4g uniform gw=%.4g sog=%.4g ge=%.4g\n",
+                colored.spread_pct,colored.spread_sog_pct,colored.spread_ge_pct,
+                uniform.spread_pct,uniform.spread_sog_pct,uniform.spread_ge_pct);
+        }
+        sensor_ok = sensor_ok && est_ok;
+        std::printf("estimator_ok=%d\n",(int)est_ok);
         return (worst<.001 && periodic<1e-10 && constant<1e-10 && filtered<1e-10 && filtered_ref<1e-5 && sensor_ok)?0:1;
     }
     if (bench) {
@@ -608,13 +688,21 @@ int main(int argc, char** argv) {
     if (wb_failure) {
         int h = height>0 ? height : rows;
         auto eps_c=illuminant_eps(illuminant,illum_temp,illum_mono,photons_per_sec,spec_step);
-        auto fail=simulate_wb_failure(eps_c,exposure,width,h,true);
-        auto ctrl=simulate_wb_failure(eps_c,exposure,width,h,false);
+        auto fail=evaluate_wb_methods(eps_c,exposure,width,h,true);
+        auto ctrl=evaluate_wb_methods(eps_c,exposure,width,h,false);
         std::fprintf(stderr,"wb_failure illuminant=%s temp=%.9g eps_rgb=%.9g,%.9g,%.9g\n",illuminant.c_str(),illum_temp,eps_c[0],eps_c[1],eps_c[2]);
         std::fprintf(stderr,"wb_failure colored gains_gw=%.9g,%.9g,%.9g gains_ideal=%.9g,%.9g,%.9g neutral_after_gw=%.9g,%.9g,%.9g neutral_spread_pct=%.9g\n",
             fail.gains_gw[0],fail.gains_gw[1],fail.gains_gw[2],fail.gains_ideal[0],fail.gains_ideal[1],fail.gains_ideal[2],
             fail.neutral_after_gw[0],fail.neutral_after_gw[1],fail.neutral_after_gw[2],fail.spread_pct);
         std::fprintf(stderr,"wb_failure uniform_control neutral_spread_pct=%.9g\n",ctrl.spread_pct);
+        std::fprintf(stderr,"wb_methods colored gw_spread=%.9g sog_spread=%.9g ge_spread=%.9g neutral_gw=%.9g,%.9g,%.9g neutral_sog=%.9g,%.9g,%.9g neutral_ge=%.9g,%.9g,%.9g\n",
+            fail.spread_pct,fail.spread_sog_pct,fail.spread_ge_pct,
+            fail.neutral_after_gw[0],fail.neutral_after_gw[1],fail.neutral_after_gw[2],
+            fail.neutral_after_sog[0],fail.neutral_after_sog[1],fail.neutral_after_sog[2],
+            fail.neutral_after_ge[0],fail.neutral_after_ge[1],fail.neutral_after_ge[2]);
+        std::fprintf(stderr,"wb_methods colored gains_sog=%.9g,%.9g,%.9g gains_ge=%.9g,%.9g,%.9g\n",
+            fail.gains_sog[0],fail.gains_sog[1],fail.gains_sog[2],fail.gains_ge[0],fail.gains_ge[1],fail.gains_ge[2]);
+        std::fprintf(stderr,"wb_methods uniform gw_spread=%.9g sog_spread=%.9g ge_spread=%.9g neutral_ge=%.9g,%.9g,%.9g gains_ge=%.9g,%.9g,%.9g\n",ctrl.spread_pct,ctrl.spread_sog_pct,ctrl.spread_ge_pct,ctrl.neutral_after_ge[0],ctrl.neutral_after_ge[1],ctrl.neutral_after_ge[2],ctrl.gains_ge[0],ctrl.gains_ge[1],ctrl.gains_ge[2]);
         return 0;
     }
     if (quant_sweep) {
@@ -744,6 +832,8 @@ int main(int argc, char** argv) {
             auto rgb=demosaic_bilinear(em,width,h);
             std::array<double,3> gains{wb_r,wb_g,wb_b};
             if (wb_mode=="auto") gains=wb_auto_gains(rgb);
+            else if (wb_mode=="shades") gains=gains_from_estimate(shades_estimate(rgb));
+            else if (wb_mode=="grayedge") gains=gains_from_estimate(grayedge_estimate(rgb,width,h));
             apply_wb(rgb,gains,sensor.full_well_e);
             rgb16.resize(rgb.size()*3);
             double post[3]={0,0,0};
@@ -756,6 +846,8 @@ int main(int argc, char** argv) {
             auto rgb=demosaic_bilinear(img,width,h);
             std::array<double,3> gains{wb_r,wb_g,wb_b};
             if (wb_mode=="auto") gains=wb_auto_gains(rgb);
+            else if (wb_mode=="shades") gains=gains_from_estimate(shades_estimate(rgb));
+            else if (wb_mode=="grayedge") gains=gains_from_estimate(grayedge_estimate(rgb,width,h));
             apply_wb(rgb,gains,max_dn);
             rgb16.resize(rgb.size()*3);
             double post[3]={0,0,0};
