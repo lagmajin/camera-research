@@ -367,6 +367,219 @@ void apply_distortion(std::vector<std::array<double,3>>& rgb, int w, int h, doub
     }
     rgb.swap(out);
 }
+// ---- Low-rank PSF bank compression research core (Issue #3) ----
+// Synthetic, deterministic PSF bank + pure C++17 Jacobi SVD and compression metrics. This is
+// the data-independent numerical core specified in PSF_LOW_RANK_RESEARCH.md: it does NOT load
+// the HAIP/led-research measured tiles and is NOT wired into the image pipeline. The bank is a
+// known rank-2 mixture of a sharp core and a wide halo so the SVD invariants are exact.
+// Default-off (--psf-compress-report); the self-test checks it via psf_compress_ok.
+struct PsfCompressResult {
+    bool ok=false;
+    int tile=0, samples=0, rank=0;
+    double rel_rms[3]={0.0,0.0,0.0};   // reconstruction Frobenius RMS / ||M|| for ranks 1,2,3
+    double flux_err[3]={0.0,0.0,0.0};  // max |sum(reconstructed PSF)-1| across samples, ranks 1,2,3
+    double cent_err[3]={0.0,0.0,0.0};  // max |PSF centroid offset from tile center| px, ranks 1,2,3
+    double neg_mass[3]={0.0,0.0,0.0};  // max total negative mass per reconstructed PSF, ranks 1,2,3
+    double ee_orig=0.0, ee_r1=0.0, ee_r2=0.0; // encircled energy within R for the max-halo sample
+    double const_dev=0.0;              // max |constant image convolved with blended kernel - const|
+    bool centroid_helper_ok=false;
+    long long mem_full=0, mem_rank2=0; // doubles: full bank vs U_r + coefficient factors
+};
+// Centroid of a T*T kernel relative to the tile center, in pixels.
+static void psf_centroid_rel(const std::vector<double>& k, int T, double& cx, double& cy) {
+    int c=(T-1)/2; double s=0.0, wx=0.0, wy=0.0;
+    for(int y=0;y<T;++y) for(int x=0;x<T;++x){
+        double v=k[(size_t)y*T+x]; s+=v; wx+=(double)(x-c)*v; wy+=(double)(y-c)*v;
+    }
+    cx = s>1e-300 ? wx/s : 0.0;
+    cy = s>1e-300 ? wy/s : 0.0;
+}
+// Cyclic Jacobi eigen-decomposition of a symmetric n*n matrix (passed by value; n is tiny).
+// On return eigval[j] are eigenvalues sorted descending and V[k][j] are the matching
+// orthonormal eigenvectors as columns. Deterministic, no RNG, no LAPACK.
+static void jacobi_eigen_symmetric(std::vector<std::vector<double>> A,
+                                   std::vector<double>& eigval,
+                                   std::vector<std::vector<double>>& V) {
+    int n=(int)A.size();
+    V.assign(n, std::vector<double>(n,0.0));
+    for(int i=0;i<n;++i) V[i][i]=1.0;
+    const int MAX_SWEEPS=120;
+    for(int sweep=0; sweep<MAX_SWEEPS; ++sweep){
+        double off=0.0;
+        for(int p=0;p<n;++p) for(int q=p+1;q<n;++q) off += A[p][q]*A[p][q];
+        if(off < 1e-28) break;
+        for(int p=0;p<n;++p) for(int q=p+1;q<n;++q){
+            double apq=A[p][q];
+            if(std::abs(apq) < 1e-15) continue;
+            double app=A[p][p], aqq=A[q][q];
+            double tau=(aqq-app)/(2.0*apq);
+            double t;
+            if(tau>=0.0) t=1.0/(tau+std::sqrt(1.0+tau*tau));
+            else         t=-1.0/(-tau+std::sqrt(1.0+tau*tau));
+            double c=1.0/std::sqrt(1.0+t*t), s=t*c;
+            for(int i=0;i<n;++i) if(i!=p && i!=q){
+                double aip=A[i][p], aiq=A[i][q];
+                double nip=c*aip - s*aiq;
+                double niq=s*aip + c*aiq;
+                A[i][p]=A[p][i]=nip;
+                A[i][q]=A[q][i]=niq;
+            }
+            double app2=c*c*app + s*s*aqq - 2.0*c*s*apq;
+            double aqq2=s*s*app + c*c*aqq + 2.0*c*s*apq;
+            A[p][p]=app2; A[q][q]=aqq2; A[p][q]=A[q][p]=0.0;
+            for(int k=0;k<n;++k){
+                double vkp=V[k][p], vkq=V[k][q];
+                V[k][p]=c*vkp - s*vkq;
+                V[k][q]=s*vkp + c*vkq;
+            }
+        }
+    }
+    eigval.resize(n);
+    std::vector<int> idx(n);
+    for(int i=0;i<n;++i){ eigval[i]=A[i][i]; idx[i]=i; }
+    std::sort(idx.begin(), idx.end(), [&](int a,int b){ return eigval[a] > eigval[b]; });
+    std::vector<double> ev(n);
+    std::vector<std::vector<double>> eV(n, std::vector<double>(n,0.0));
+    for(int j=0;j<n;++j){
+        ev[j]=eigval[idx[j]];
+        for(int k=0;k<n;++k) eV[k][j]=V[k][idx[j]];
+    }
+    eigval.swap(ev); V.swap(eV);
+}
+static PsfCompressResult run_psf_compress_demo() {
+    PsfCompressResult R;
+    const int T=15, N=T*T, m=6;
+    R.tile=T; R.samples=m;
+    const int cc=(T-1)/2;
+    const double sig_s=1.2, sig_h=4.0;
+    std::vector<double> gs((size_t)N,0.0), gh((size_t)N,0.0);
+    double ss=0.0, sh=0.0;
+    for(int y=0;y<T;++y) for(int x=0;x<T;++x){
+        double r2=(double)((x-cc)*(x-cc)+(y-cc)*(y-cc));
+        double vs=std::exp(-r2/(2.0*sig_s*sig_s));
+        double vh=std::exp(-r2/(2.0*sig_h*sig_h));
+        gs[(size_t)y*T+x]=vs; gh[(size_t)y*T+x]=vh; ss+=vs; sh+=vh;
+    }
+    for(int i=0;i<N;++i){ gs[i]/=ss; gh[i]/=sh; }
+    const double hh[6]={0.0,0.05,0.10,0.20,0.30,0.40};
+    // M is N pixels x m samples; PSF_j = (1-h_j) sharp core + h_j wide halo, each sums to 1.
+    std::vector<std::vector<double>> M(N, std::vector<double>(m,0.0));
+    for(int i=0;i<N;++i) for(int j=0;j<m;++j) M[i][j]=(1.0-hh[j])*gs[i]+hh[j]*gh[i];
+    R.mem_full=(long long)N*m;
+    // Gram G = M^T M (m x m); Jacobi gives eigenvalues (= sigma^2) and right singular vectors V.
+    std::vector<std::vector<double>> G(m, std::vector<double>(m,0.0));
+    for(int p=0;p<m;++p) for(int q=0;q<m;++q){
+        double s=0.0; for(int i=0;i<N;++i) s+=M[i][p]*M[i][q]; G[p][q]=s;
+    }
+    std::vector<double> eig; std::vector<std::vector<double>> V;
+    jacobi_eigen_symmetric(G, eig, V);
+    double eigmax=std::max(eig.empty()?0.0:eig[0], 0.0);
+    int rank=0;
+    for(int j=0;j<m;++j){ double ev=std::max(eig[j],0.0); if(ev > 1e-12*eigmax) ++rank; }
+    R.rank=rank;
+    double normM2=0.0;
+    for(int i=0;i<N;++i) for(int j=0;j<m;++j) normM2+=M[i][j]*M[i][j];
+    auto encircled=[&](const std::vector<double>& kern){
+        double tot=0.0, in=0.0; const double R2=2.5*2.5;
+        for(int y=0;y<T;++y) for(int x=0;x<T;++x){
+            double v=kern[(size_t)y*T+x]; tot+=v;
+            double r2=(double)((x-cc)*(x-cc)+(y-cc)*(y-cc));
+            if(r2<=R2) in+=v;
+        }
+        return tot>1e-300 ? in/tot : 0.0;
+    };
+    std::vector<double> origMaxHalo((size_t)N);
+    for(int i=0;i<N;++i) origMaxHalo[i]=M[i][m-1];
+    R.ee_orig=encircled(origMaxHalo);
+    for(int ri=0;ri<3;++ri){
+        int r=ri+1;
+        std::vector<std::vector<double>> P(m, std::vector<double>(m,0.0)); // Vr Vr^T projector
+        for(int k=0;k<m;++k) for(int l=0;l<m;++l){
+            double s=0.0; for(int j=0;j<r;++j) s+=V[k][j]*V[l][j]; P[k][l]=s;
+        }
+        std::vector<std::vector<double>> Mr(N, std::vector<double>(m,0.0));
+        for(int i=0;i<N;++i) for(int j=0;j<m;++j){
+            double v=0.0; for(int k=0;k<m;++k) v+=M[i][k]*P[k][j]; Mr[i][j]=v;
+        }
+        double se=0.0, flux=0.0, cent=0.0, neg=0.0;
+        for(int j=0;j<m;++j){
+            double cs=0.0, negj=0.0;
+            std::vector<double> col((size_t)N);
+            for(int i=0;i<N;++i){
+                double v=Mr[i][j]; col[i]=v; cs+=v;
+                double d=v-M[i][j]; se+=d*d;
+                if(v<0.0) negj+=-v;
+            }
+            flux=std::max(flux, std::abs(cs-1.0));
+            neg=std::max(neg, negj);
+            double cx=0.0, cy=0.0; psf_centroid_rel(col,T,cx,cy);
+            cent=std::max(cent, std::max(std::abs(cx),std::abs(cy)));
+            if(j==m-1){
+                double ee=encircled(col);
+                if(ri==0) R.ee_r1=ee;
+                if(ri==1) R.ee_r2=ee;
+            }
+        }
+        R.rel_rms[ri]=std::sqrt(se/std::max(normM2,1e-300));
+        R.flux_err[ri]=flux; R.cent_err[ri]=cent; R.neg_mass[ri]=neg;
+    }
+    R.mem_rank2=(long long)N*2+(long long)m*2;
+    // Uniform-field flux: bilinear-style blend of 4 neighbouring PSFs with weights summing to 1;
+    // the blended kernel sums to 1, so an edge-replicated constant image is unchanged. This is
+    // the uniform-field test, distinct from the point-source PSF total-flux test above.
+    {
+        const int nb=4; const int bidx[nb]={1,2,3,4}; const double bw[nb]={0.1,0.2,0.3,0.4};
+        std::vector<double> b((size_t)N,0.0);
+        for(int q=0;q<nb;++q) for(int i=0;i<N;++i) b[i]+=bw[q]*M[i][bidx[q]];
+        const int IH=8, IW=8; const double cval=0.3;
+        std::vector<double> img((size_t)IH*IW,cval);
+        auto cl=[&](int v,int mm){ return std::min(std::max(v,0),mm-1); };
+        double dev=0.0;
+        for(int oy=0;oy<IH;++oy) for(int ox=0;ox<IW;++ox){
+            double acc=0.0;
+            for(int ky=0;ky<T;++ky) for(int kx=0;kx<T;++kx){
+                int sy=cl(oy+ky-cc,IH), sx=cl(ox+kx-cc,IW);
+                acc+=b[(size_t)ky*T+kx]*img[(size_t)sy*IW+sx];
+            }
+            dev=std::max(dev, std::abs(acc-cval));
+        }
+        R.const_dev=dev;
+    }
+    // Centroid helper positive control: a unit delta at offset (dx=-1, dy=+2) from center.
+    {
+        std::vector<double> d((size_t)N,0.0);
+        int px=cc-1, py=cc+2;
+        d[(size_t)py*T+px]=1.0;
+        double cx=0.0, cy=0.0; psf_centroid_rel(d,T,cx,cy);
+        R.centroid_helper_ok = (std::abs(cx+1.0)<1e-9 && std::abs(cy-2.0)<1e-9);
+    }
+    R.ok = (rank==2)
+        && R.rel_rms[1] < 1e-8
+        && R.rel_rms[0] > R.rel_rms[1]
+        && R.flux_err[1] < 1e-8
+        && R.cent_err[1] < 1e-8
+        && R.neg_mass[1] < 1e-8
+        && R.const_dev < 1e-10
+        && R.centroid_helper_ok
+        && std::abs(R.ee_r2-R.ee_orig) < 1e-6;
+    return R;
+}
+static void print_psf_compress_report() {
+    PsfCompressResult R=run_psf_compress_demo();
+    std::puts("psf_compress synthetic low-rank PSF bank (Issue #3 research core; no measured HAIP/led-research data, not wired into the image pipeline)");
+    std::printf("tile=%d samples=%d detected_rank=%d (synthetic bank is known rank 2: sharp core + wide halo)\n", R.tile,R.samples,R.rank);
+    std::puts("rank,rel_frobenius_rms,max_flux_err,max_centroid_err_px,max_negative_mass,rank_factors_doubles");
+    for(int ri=0;ri<3;++ri){
+        int r=ri+1;
+        long long mem=(long long)R.tile*R.tile*r+(long long)R.samples*r;
+        std::printf("%d,%.6g,%.3g,%.3g,%.3g,%lld\n", r,R.rel_rms[ri],R.flux_err[ri],R.cent_err[ri],R.neg_mass[ri],mem);
+    }
+    std::printf("encircled_energy R=2.5px max_halo_sample(h=0.4): original=%.5f rank1=%.5f rank2=%.5f\n", R.ee_orig,R.ee_r1,R.ee_r2);
+    std::printf("uniform_field bilinear 4-PSF blend weights sum=1: max constant-image deviation=%.3g ; point-source PSF flux err rank2=%.3g (separate tests)\n", R.const_dev,R.flux_err[1]);
+    std::printf("memory full_bank_doubles=%lld rank2_U+coeff_doubles=%lld centroid_helper_ok=%d\n", R.mem_full,R.mem_rank2,(int)R.centroid_helper_ok);
+    std::fprintf(stderr,"psf_compress_report rank=%d relrms r1=%.3g r2=%.3g r3=%.3g flux2=%.2g cent2=%.2g neg2=%.2g ee orig=%.4f r1=%.4f r2=%.4f const_dev=%.2g ok=%d\n",
+        R.rank,R.rel_rms[0],R.rel_rms[1],R.rel_rms[2],R.flux_err[1],R.cent_err[1],R.neg_mass[1],R.ee_orig,R.ee_r1,R.ee_r2,R.const_dev,(int)R.ok);
+}
 // ---- Wave-optics diffraction (Issue #2): FFT Fraunhofer PSF of a circular pupil ----
 // Separable 2D radix-2 FFT built from the existing 1D fft(); n must be a power of two.
 std::vector<std::complex<double>> fft2(std::vector<std::complex<double>> a, int n) {
@@ -683,12 +896,14 @@ int main(int argc, char** argv) {
     bool spike_report=false; // Issue #2: polygonal aperture diffraction spikes / Starburst report
     bool glare_report=false; // Issue #9: veiling-glare wide-component + black-target metric report
     bool mtf_report=false; // Issue #2: diffraction-limited MTF / resolution report
+    bool psf_compress_report=false; // Issue #3: synthetic low-rank PSF/SVD compression research report
     for (int i=1;i<argc;++i) {
         if (!std::strcmp(argv[i],"--test")) {test=true;continue;}
         if (!std::strcmp(argv[i],"--diffraction-report")) {diffraction_report=true;continue;}
         if (!std::strcmp(argv[i],"--spike-report")) {spike_report=true;continue;}
         if (!std::strcmp(argv[i],"--glare-report")) {glare_report=true;continue;}
         if (!std::strcmp(argv[i],"--mtf-report")) {mtf_report=true;continue;}
+        if (!std::strcmp(argv[i],"--psf-compress-report")) {psf_compress_report=true;continue;}
         if (!std::strcmp(argv[i],"--bench")) {bench=true;continue;}
         if (!std::strcmp(argv[i],"--ptc")) {ptc=true;continue;}
         if (!std::strcmp(argv[i],"--dark-sweep")) {dark_sweep=true;continue;}
@@ -1255,6 +1470,14 @@ int main(int argc, char** argv) {
         }
         sensor_ok = sensor_ok && tang_ok;
         std::printf("tang_ok=%d\n",(int)tang_ok);
+        // Low-rank PSF compression core (Issue #3): synthetic rank-2 bank + Jacobi SVD and
+        // separate point-source flux vs uniform-field constant tests. No measured data, no RNG.
+        PsfCompressResult pc=run_psf_compress_demo();
+        std::printf("psf_compress rank=%d relrms1=%.3g relrms2=%.3g flux2=%.2g cent2=%.2g neg2=%.2g ee=%.4f/%.4f constdev=%.2g helper=%d psf_compress_ok=%d\n",
+            pc.rank,pc.rel_rms[0],pc.rel_rms[1],pc.flux_err[1],pc.cent_err[1],pc.neg_mass[1],
+            pc.ee_orig,pc.ee_r2,pc.const_dev,(int)pc.centroid_helper_ok,(int)pc.ok);
+        sensor_ok = sensor_ok && pc.ok;
+        std::printf("psf_compress_ok=%d\n",(int)pc.ok);
         return (worst<.001 && periodic<1e-10 && constant<1e-10 && filtered<1e-10 && filtered_ref<1e-5 && sensor_ok)?0:1;
     }
     if (bench) {
@@ -1405,6 +1628,11 @@ int main(int argc, char** argv) {
         double N_cross=2.0*pitch_um/(lam_nm*1e-3); // pitch/lambda both um: N where f_c,px = Nyquist 0.5
         std::fprintf(stderr,"mtf_report x50=%.4g f_c=1/(lambda N); diffraction cutoff crosses sensor Nyquist at N~%.2g for pitch %.2gum (lambda %.0fnm)\n",
             x50,N_cross,pitch_um,lam_nm);
+        return 0;
+    }
+    if (psf_compress_report) {
+        // Issue #3 data-independent low-rank PSF/SVD research core (synthetic bank only).
+        print_psf_compress_report();
         return 0;
     }
     if (banding) {

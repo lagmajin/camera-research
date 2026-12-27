@@ -442,6 +442,28 @@ Sources:
 
 **接線/偏心（decentering）項 p1/p2 の追加**: Brown-Conrady の一次接線項を `warp_distortion_plane` に追加した（正規化座標の逆写像。`p1=p2=0` で半径のみの経路と完全一致）。`--test` に `tang_ok` を固定（k1=0・p1=0.02 の軸外デルタで出力差 0.355、軸上デルタのピークは中心に留まり中心値 1.000、rng なし）。なお本文で「偏心・接線歪みは未モデル」とした記述のうち、一次 p1/p2 の**数値コアと単体テストは追加済み**で、画像/CLI パスへの p1/p2 露出と実レンズ処方による較正が未実装という意味である。半径 k1 は `--distortion` で画像利用できるが、接線係数は現状テスト/ライブラリコアのみ。二次 k2/k3、多項式化された偏心・傾き、製造公差は引き続き Issue #1/#7 のレンズデータ前提。
 
+### 低ランク PSF 圧縮コア（Issue #3 研究メモのデータ不要部分を実装）
+
+[`PSF_LOW_RANK_RESEARCH.md`](PSF_LOW_RANK_RESEARCH.md) の §4/§6 で設計した、外部実測データ不要の数値コアを追加した。`--psf-compress-report`（既定オフ）で合成 PSF bank に対する Jacobi SVD と圧縮メトリクスを表示する。画像/CLI パイプラインには未接続で、既存の出力・RNG 呼び出し順・テスト値は不変（`--test` の終了コード 0、全 `*_ok=1`）。
+
+- 合成 bank: 15×15 タイル・6 標本。各 PSF を鋭い中心ガウシアン（σ=1.2px）と広いハロー（σ=4.0px）の非負・総和 1・重心 0 の混合 `PSF_j=(1-h_j)core+h_j halo`（h_j=0,0.05,0.1,0.2,0.3,0.4）とし、行列ランクがちょうど 2 であることを解析的に既知にした。
+- 純 C++17 の巡回 Jacobi 固有値分解（`MᵀM` の小さなグラム行列、LAPACK/RNG なし）で特異値と右特異ベクトルを求め、`Vr Vrᵀ` の射影でランク r 再構成する。
+- メトリクス（`psf_compress_ok` と report で固定）: 検出ランク=2、再構成 Frobenius 相対 RMS が rank1=0.0525 / rank2=3.0e-15（rank1 はハロー変動を落として誤差、rank2 は機械精度）、点光源 PSF のフラックス誤差 rank2=1.3e-14、重心誤差 1.3e-16、負質量 0、重心ヘルパの陽性対照（デルタを -1,+2 px で復元）。**一様場の光束と点光源の全光束は別々に検査**（Issue #3 コメントの「混ぜるな」指示）: 一様場は bilinear 4 PSF 混合（重み和 1）で定数画像が不変（dev=0）、点光源は PSF 総和=1 で別測定。
+- 裾/ハロー: 最大ハロー標本（h=0.4）の半径 2.5px 包囲エネルギーは元 0.63145、rank1 0.80077（広いハローを打ち切ると小半径エネルギーが過大になり裾光束が失われる）、rank2 0.63145 で元と一致。広域ハロー/veiling を SVD 前に分離する設計の合成的な裏取り。
+- メモリ: 全 bank 1350 doubles に対し rank2 の U+係数は 462 doubles。
+
+限界: これは合成の低ランク構造と数値コアの検証であり、HAIP/led-research の実測 48 点 PSF（630/550nm、青 470nm 欠測・500–525nm 不良、640×480 走査系でレンズ単体でない）の圧縮・色ずれ・裾検証はまだ。実測 `measured.npz`/`psfs_measured.tif` は CC BY 4.0（Zabic et al. 2024, [DOI 10.25835/yu47lho4](https://doi.org/10.25835/yu47lho4)）だが未ダウンロード・未同梱。実測データ取得後に係数の画角/波長/深度補間、MTF50、前景輪郭漏れ、メモリ/計算時間、画像パイプライン接続を拡張する。Issue #3 は開いたまま `Refs #3`。#9 の広域 veiling/黒標的は `b460bb3` で導入済み（0.39096%/v=0.00391 は led-research 103 と整合）、個別ゴースト/Fresnel/コーティング・寄与上界は #1/#7 のレンズ処方/光線データ前提で未着手。
+
+再現:
+
+```sh
+cmake --build build/pwm --config Release
+build\pwm\Release\camera_pwm.exe --test                  # psf_compress_ok=1 を含む全 *_ok=1、終了コード 0
+build\pwm\Release\camera_pwm.exe --psf-compress-report  # ランク別 RMS/フラックス/重心/負質量/EE/メモリ表
+```
+
+Sources・設計・アクセス状況は [`PSF_LOW_RANK_RESEARCH.md`](PSF_LOW_RANK_RESEARCH.md)（arxiv [1401.7642](https://arxiv.org/abs/1401.7642) / [HAIP DOI 10.25835/yu47lho4](https://doi.org/10.25835/yu47lho4) / [led-research 103 note @b2cb318](https://github.com/lagmajin/led-research/blob/b2cb318/experiments/simulation/103-facets/note.md) / [Imatest veiling](https://docs.imatest.com/2020.2/veilingglare)）。
+
 ## 実験記録
 
 Linux、GCC 14.2、`-O3` の一実行。`./pwm --test` の乱数シードは42。
