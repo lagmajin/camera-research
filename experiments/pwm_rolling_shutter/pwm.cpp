@@ -864,6 +864,17 @@ static void print_dof_report(){
     std::fprintf(stderr,"dof_report note: hyperfocal branch 24mm f/2.8 focus 10m: H=%.0fmm DN=%.0fmm far_inf=%d (s>=H; at s=H exactly DN=H/2, asserted in --test). Geometric CoC is the large-defocus counterpart to the Airy/wave PSF; crossover when CoC diameter ~ 2.44 lambda N. Disk-kernel constant/flux/identity tests run under --test (dof_ok). Research-map addition (OPTICS_RESEARCH.md), no numbered issue; image-space bokeh needs a per-pixel depth buffer (future).\n",
         hyp.H,hyp.DN,(int)hyp.far_inf);
 }
+// RGB wrapper for the uniform geometric defocus (pillbox disk) on the pre-CFA optical buffer.
+// Uniform blur only: without a per-pixel depth map this is NOT depth-dependent DoF/bokeh.
+void apply_defocus_disk(std::vector<std::array<double,3>>& rgb, int w, int h, double radius_px) {
+    if(radius_px<=0.0 || rgb.empty()) return;
+    for(int c=0;c<3;++c){
+        std::vector<double> plane(rgb.size());
+        for(size_t i=0;i<rgb.size();++i) plane[i]=rgb[i][c];
+        defocus_disk_blur(plane,w,h,radius_px);
+        for(size_t i=0;i<rgb.size();++i) rgb[i][c]=plane[i];
+    }
+}
 // ---- Polygonal aperture diffraction spikes (Issue #2 continued; Starburst/Spikes) ----
 // Regular N-gon complex pupil, circumradius R samples, amplitude 1 inside / 0 outside.
 // Edge normals at alpha_i = rotation + i*2pi/N, apothem a=R cos(pi/N); a ray at angle th
@@ -1122,6 +1133,7 @@ int main(int argc, char** argv) {
     double vignetting_deg=0.0; // natural cos^4 lens vignetting corner half-field angle [deg], 0=off
     double distortion_k1=0.0; // radial geometric lens distortion (Brown-Conrady-style), 0=off
     double tangent_p1=0.0, tangent_p2=0.0; // Brown-Conrady decentering/tangential coefficients (Issue #7), 0=off
+    double defocus_radius_px=0.0; // uniform geometric defocus (pillbox bokeh disk) radius in px, 0=off; no depth -> not real DoF
     bool diffraction_report=false; // Issue #2: FFT circular-aperture Airy diffraction report
     bool spike_report=false; // Issue #2: polygonal aperture diffraction spikes / Starburst report
     bool glare_report=false; // Issue #9: veiling-glare wide-component + black-target metric report
@@ -1169,7 +1181,7 @@ int main(int argc, char** argv) {
             else throw std::runtime_error("--psf must be none, diffract or gaussian");
             continue;
         }
-        if (!std::strcmp(argv[i],"--f-number") || !std::strcmp(argv[i],"--pixel-pitch-um") || !std::strcmp(argv[i],"--psf-sigma-px") || !std::strcmp(argv[i],"--ca") || !std::strcmp(argv[i],"--vignetting") || !std::strcmp(argv[i],"--distortion") || !std::strcmp(argv[i],"--tangent-p1") || !std::strcmp(argv[i],"--tangent-p2")) {
+        if (!std::strcmp(argv[i],"--f-number") || !std::strcmp(argv[i],"--pixel-pitch-um") || !std::strcmp(argv[i],"--psf-sigma-px") || !std::strcmp(argv[i],"--ca") || !std::strcmp(argv[i],"--vignetting") || !std::strcmp(argv[i],"--distortion") || !std::strcmp(argv[i],"--tangent-p1") || !std::strcmp(argv[i],"--tangent-p2") || !std::strcmp(argv[i],"--defocus-blur")) {
             const char* flag=argv[i];
             if (i+1>=argc) throw std::runtime_error("missing optics value");
             double v=std::atof(argv[++i]);
@@ -1180,6 +1192,7 @@ int main(int argc, char** argv) {
             else if (!std::strcmp(flag,"--distortion")) distortion_k1=v;
             else if (!std::strcmp(flag,"--tangent-p1")) tangent_p1=v;
             else if (!std::strcmp(flag,"--tangent-p2")) tangent_p2=v;
+            else if (!std::strcmp(flag,"--defocus-blur")) defocus_radius_px=v;
             else psf_sigma_px=v;
             continue;
         }
@@ -2071,6 +2084,10 @@ int main(int argc, char** argv) {
                 for(size_t i=0;i<Npx;++i) opt[i][0]=plane[i];
             }
         }
+        // Uniform geometric defocus (pillbox bokeh disk) on the same pre-CFA linear buffer,
+        // after the PSF and before vignetting/distortion; radius in px, off by default. Uniform
+        // only: without a per-pixel depth map this is NOT depth-dependent DoF/bokeh.
+        if (defocus_radius_px>0.0) apply_defocus_disk(opt,width,h,defocus_radius_px);
         // Natural lens vignetting (cos^4 field falloff) on the linear optical image, after
         // CA/PSF and before the row PWM factor m(y) and CFA/sensor; off (0) by default.
         if (vignetting_deg>0.0) apply_vignetting(opt,width,h,vignetting_deg);
