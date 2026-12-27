@@ -316,6 +316,49 @@ void apply_chromatic_aberration(std::vector<std::array<double,3>>& rgb, int w, i
     }
     rgb.swap(out);
 }
+// Geometric radial lens distortion (Issue #7/#10), achromatic pre-CFA remap.
+// First-order Brown-Conrady-style radial field via backward sampling. For output radius rd,
+// rn=rd/r_corner and inverse radial magnification scale=1+k1 rn^2; the ideal source radius is
+// r_u=rd/scale, sampled with the same bilinear edge-replicate resampler as CA. k1>0 displaces
+// off-axis content outward, k1<0 inward. Barrel/pincushion sign-to-name is mapping/convention
+// dependent (sources disagree on the k1 sign); this is a research proxy, not a calibrated lens
+// prescription, and decentering/tangential distortion is not modelled. k1=0 is identity (skip).
+void warp_distortion_plane(const std::vector<double>& src, std::vector<double>& dst,
+                           int w, int h, double k1) {
+    dst.assign(src.size(), 0.0);
+    double cx=(w-1)*0.5, cy=(h-1)*0.5;
+    double r_corner=std::sqrt(cx*cx+cy*cy);
+    auto sample=[&](double fx,double fy)->double{
+        int x0=(int)std::floor(fx), y0=(int)std::floor(fy);
+        double tx=fx-x0, ty=fy-y0;
+        auto cl=[&](int v,int m){ return std::min(std::max(v,0),m-1); };
+        int xa=cl(x0,w), xb=cl(x0+1,w), ya=cl(y0,h), yb=cl(y0+1,h);
+        double v00=src[(size_t)ya*w+xa], v10=src[(size_t)ya*w+xb];
+        double v01=src[(size_t)yb*w+xa], v11=src[(size_t)yb*w+xb];
+        return (v00*(1.0-tx)+v10*tx)*(1.0-ty) + (v01*(1.0-tx)+v11*tx)*ty;
+    };
+    for(int y=0;y<h;++y) for(int x=0;x<w;++x){
+        double dx=(double)x-cx, dy=(double)y-cy;
+        double rd=std::sqrt(dx*dx+dy*dy);
+        double rn = r_corner>0.0 ? rd/r_corner : 0.0;
+        double scale=1.0+k1*rn*rn;
+        if(scale<=1e-6) scale=1e-6; // keep inverse map finite for large |k1| (out of valid range)
+        double inv=1.0/scale;
+        double sx=cx+dx*inv, sy=cy+dy*inv; // = c + radial_unit*(rd/scale)
+        dst[(size_t)y*w+x]=sample(sx,sy);
+    }
+}
+void apply_distortion(std::vector<std::array<double,3>>& rgb, int w, int h, double k1) {
+    if (k1==0.0 || rgb.empty()) return;
+    std::vector<std::array<double,3>> out(rgb.size());
+    for(int c=0;c<3;++c){
+        std::vector<double> src(rgb.size()), dst;
+        for(size_t i=0;i<rgb.size();++i) src[i]=rgb[i][c];
+        warp_distortion_plane(src,dst,w,h,k1);
+        for(size_t i=0;i<rgb.size();++i) out[i][c]=dst[i];
+    }
+    rgb.swap(out);
+}
 // ---- Wave-optics diffraction (Issue #2): FFT Fraunhofer PSF of a circular pupil ----
 // Separable 2D radix-2 FFT built from the existing 1D fft(); n must be a power of two.
 std::vector<std::complex<double>> fft2(std::vector<std::complex<double>> a, int n) {
@@ -627,6 +670,7 @@ int main(int argc, char** argv) {
     std::string psf_mode="none"; double f_number=2.8, pixel_pitch_um=1.0, psf_sigma_px=1.0;
     double ca_strength=0.0; // lateral chromatic aberration: fractional radial R/B magnification
     double vignetting_deg=0.0; // natural cos^4 lens vignetting corner half-field angle [deg], 0=off
+    double distortion_k1=0.0; // radial geometric lens distortion (Brown-Conrady-style), 0=off
     bool diffraction_report=false; // Issue #2: FFT circular-aperture Airy diffraction report
     bool spike_report=false; // Issue #2: polygonal aperture diffraction spikes / Starburst report
     bool glare_report=false; // Issue #9: veiling-glare wide-component + black-target metric report
@@ -666,7 +710,7 @@ int main(int argc, char** argv) {
             else throw std::runtime_error("--psf must be none, diffract or gaussian");
             continue;
         }
-        if (!std::strcmp(argv[i],"--f-number") || !std::strcmp(argv[i],"--pixel-pitch-um") || !std::strcmp(argv[i],"--psf-sigma-px") || !std::strcmp(argv[i],"--ca") || !std::strcmp(argv[i],"--vignetting")) {
+        if (!std::strcmp(argv[i],"--f-number") || !std::strcmp(argv[i],"--pixel-pitch-um") || !std::strcmp(argv[i],"--psf-sigma-px") || !std::strcmp(argv[i],"--ca") || !std::strcmp(argv[i],"--vignetting") || !std::strcmp(argv[i],"--distortion")) {
             const char* flag=argv[i];
             if (i+1>=argc) throw std::runtime_error("missing optics value");
             double v=std::atof(argv[++i]);
@@ -674,6 +718,7 @@ int main(int argc, char** argv) {
             else if (!std::strcmp(flag,"--pixel-pitch-um")) pixel_pitch_um=v;
             else if (!std::strcmp(flag,"--ca")) ca_strength=v;
             else if (!std::strcmp(flag,"--vignetting")) vignetting_deg=v;
+            else if (!std::strcmp(flag,"--distortion")) distortion_k1=v;
             else psf_sigma_px=v;
             continue;
         }
@@ -1144,6 +1189,38 @@ int main(int argc, char** argv) {
         }
         sensor_ok = sensor_ok && vig_ok;
         std::printf("vig_ok=%d\n",(int)vig_ok);
+        // Geometric radial distortion remap (deterministic, no RNG): an off-axis delta at r=20
+        // moves outward for k1>0 and inward for k1<0; k1=0 is identity; an on-axis delta fixed.
+        bool dist_ok=true;
+        {
+            const int DW=65,DH=65; const double DC=(DW-1)*0.5; // 32; larger margin so outward warp does not clamp at the border
+            auto warp_delta=[&](int dx,int dy,double k1){
+                std::vector<double> src((size_t)DW*DH,0.0), dst;
+                src[(size_t)((int)DC+dy)*DW+((int)DC+dx)]=1.0;
+                warp_distortion_plane(src,dst,DW,DH,k1);
+                return dst;
+            };
+            auto centroid=[&](const std::vector<double>& d){
+                double sx=0,sy=0,ss=0;
+                for(int y=0;y<DH;++y) for(int x=0;x<DW;++x){ double v=d[(size_t)y*DW+x]; sx+=v*x; sy+=v*y; ss+=v; }
+                return std::array<double,3>{ss>0?sx/ss:DC, ss>0?sy/ss:DC, ss};
+            };
+            auto c0=centroid(warp_delta(20,0,0.0));
+            auto cp=centroid(warp_delta(20,0,+0.3));
+            auto cn=centroid(warp_delta(20,0,-0.3));
+            auto cc=centroid(warp_delta(0,0,+0.3));
+            double d0=c0[0]-DC, dp=cp[0]-DC, dn=cn[0]-DC;
+            // r=20 on Rc=45.25 (65 grid): rn^2~0.195, k=+-0.3 -> ~+-1.2px radial shift, peak
+            // stays ~11px inside the border (no edge clamp); wide deterministic centroid guards.
+            dist_ok = std::abs(d0-20.0)<0.6
+                && dp>20.5 && dp<22.3
+                && dn>17.7 && dn<19.5
+                && std::abs(cc[0]-DC)<0.6 && std::abs(cc[1]-DC)<0.6;
+            std::printf("distort r20: k0=%.3f k+0.3=%.3f k-0.3=%.3f onaxis=(%.2f,%.2f) dist_ok=%d\n",
+                d0,dp,dn,cc[0]-DC,cc[1]-DC,(int)dist_ok);
+        }
+        sensor_ok = sensor_ok && dist_ok;
+        std::printf("dist_ok=%d\n",(int)dist_ok);
         return (worst<.001 && periodic<1e-10 && constant<1e-10 && filtered<1e-10 && filtered_ref<1e-5 && sensor_ok)?0:1;
     }
     if (bench) {
@@ -1415,6 +1492,9 @@ int main(int argc, char** argv) {
         // Natural lens vignetting (cos^4 field falloff) on the linear optical image, after
         // CA/PSF and before the row PWM factor m(y) and CFA/sensor; off (0) by default.
         if (vignetting_deg>0.0) apply_vignetting(opt,width,h,vignetting_deg);
+        // Geometric radial distortion (achromatic lens aberration) on the same pre-CFA linear
+        // optical buffer; composed as an independent first-order lens-transfer layer. Off by default.
+        if (distortion_k1!=0.0) apply_distortion(opt,width,h,distortion_k1);
         // Pass 2: apply the row's rolling-shutter/PWM exposure average m(y) to the blurred
         // optics, then CFA sample + per-pixel sensor (PRNU/dark/DSNU, shot+read, quantise). The
         // single apply_charge rng call per pixel stays in raster order; with psf=none blurred Q

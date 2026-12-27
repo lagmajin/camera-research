@@ -66,6 +66,7 @@ CSVの各行は行番号、露光開始時刻（µs）、理想矩形波の時�
 | --glare-report | Issue #9: 広域 veiling-glare 全画面平均ミキシングと黒標的の迷光比（面積スイープ・フラックス保存）を固定条件で stdout に出力（計測モード） | なし |
 | --mtf-report | Issue #2: 回折制限 MTF（円形瞳 OTF）のカットオフ・MTF50・Nyquist 関係を F1.4–F22 で stdout に出力（計測モード） | なし |
 | --vignetting | 自然周辺光量低下（cos⁴ 則）の隅半画角 [deg]。0=オフ。CFA 前の線形光学像に乗算（機械/瞳孔/テレセントリックは未モデル） | 0 |
+| --distortion | 半径方向幾何歪み k1（Brown-Conrady 系一次ラジアル再サンプリング、0=オフ）。正で軸外を外側/負で内側へ移動。バレル/ピンクッション名は写像・符号規約に依存 | 0 |
 
 理想矩形波の時間積分は完全周期の積分と端の積分を足す。位相を含むため負の時刻にも対応する。残光はPWM入力に対する単一時定数の一次遅れを周期定常状態で解いた簡略モデル。`--tau-us 0` は残光なし。LEDと蛍光体の実測モデルではない。
 
@@ -415,6 +416,29 @@ v1 は **natural（幾何 cos⁴）成分のみ**で、機械的ケラレ（フ�
 - [Derivation of the "Cosine Fourth" Law for Falloff of Illuminance — D. Kerr](http://www.dougkerr.net/Pumpkin/articles/Cosine_Fourth_Falloff.pdf)
 - [Vignetting Correction: natural / pixel / optical / mechanical の4成分 — UCSD CSE252A](https://cseweb.ucsd.edu/classes/fa11/cse252A-a/hw1/vignetting_correction.pdf)
 - [Lens Vignetting: natural/optical/mechanical/pixel の原因と影響 — TechNexion](https://www.technexion.com/resources/lens-vignetting-everything-you-need-to-know/)
+
+### 幾何レンズ歪み（Barrel/Pincushion、Brown-Conrady 系）
+
+`--distortion <k1>` は、CFA 前の線形光学 RGB バッファに色非依存の半径方向リマップを追加する（`apply_distortion` / `warp_distortion_plane`、CA と同じ bilinear edge-replicate 再サンプラ）。出力半径 rd・正規化 rn=rd/r_corner に対し逆倍率 `scale=1+k1 rn²`、理想ソース半径 `r_u=rd/scale` を中心からの放射方向にサンプリングする一次の Brown-Conrady 風モデル。`k1>0` で軸外の内容が外側へ、`k1<0` で内側へ移動する。`k1=0`（既定）はワープをスキップし既存出力とビット同一。
+
+符号と写真名の対応は文献・写像方向で食い違う（555Tools は barrel=k1 負/pincushion=k1 正、vision-calibration Book は k1>0=barrel と説明）。これは歪んだ半径に k を定義するか補正（逆写像）に定義するかの違いによる。そのため実装では特定レンズ処方に紐づく写真名ではなく、後方サンプリングでの数学的な半径方向変位（外側/内側）として検証する。二次 k2/k3、偏心・接線（decentering）歪み、レンズ非対称・公差は未モデル（Issue #1/#7）。
+
+`--test` に `dist_ok` を固定（決定論的・rng なし、65×65・中心32・r=20 のデルタ）: k1=0 で重心 offset=20.000（不変）、k1=+0.3 で 21.389（外側）、k1=−0.3 で 19.000（内側）、軸上デルタは k1=+0.3 でも中心に留まる。全テスト緑。
+
+```sh
+./pwm --raw16 dist.raw --color-model bayer --scene-pattern blocks --demosaic \
+      --width 256 --height 256 --seed 42 --distortion 0.3
+./pwm --test   # dist_ok=1
+```
+
+Issue #7（偏心・傾き・公差を含むレンズ収差/画質）と #10（実機RAWとの幾何・周辺光量比較）に関連するが、多枚レンズの光線追跡・処方データや実機 RAW は無いため Refs のみで両 Issue は閉じない。
+
+Sources:
+
+- [Distortion (optics) — Wikipedia（Brown-Conrady 半径＋接線/偏心歪み）](https://en.wikipedia.org/wiki/Distortion_(optics))
+- [Radial lens distortion: barrel, pincushion and how to model them — M. Pirmoradiyan](https://mohsenpirmoradiyan.com/notes/radial-lens-distortion/)
+- [Brown-Conrady Distortion — vision-calibration Book（k1 符号規約）](https://vitalyvorobyev.github.io/calibration-rs/distortion.html)
+- [Distortion Correction（Brown-Conrady k1/k2、逆写像 bilinear）— 555Tools](https://555tools.com/en/tools/distortion-correction)
 
 ## 実験記録
 
