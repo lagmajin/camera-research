@@ -438,6 +438,23 @@ SpikeResult spike_diffraction(int n, int radius_px, int sides, double rotation) 
     res.found = axis_n>0 && gap_n>0 && res.cross_ratio>0.0;
     return res;
 }
+// ---- Veiling glare / wide stray-light (Issue #9, wide-component approximation) ----
+// Unresolved internal reflections and scatter redistribute a fraction of scene light
+// broadly. The extreme "full-screen average mixing" proxy (led-research exp.103 store
+// approximation; Imatest EOS 20D veiling-glare baseline ~0.391%) sends fraction g of every
+// pixel's light to the frame-wide mean: out = (1-g)*in + g*mean(in). Energy conserving
+// (sum out = sum in, since g*N*mean = g*sum(in)); a uniform field is unchanged. This models
+// only the WIDE component; discrete double-reflection ghosts, Fresnel/coating wavelength and
+// path contribution upper-bounds are the local-peak Issue #9 study and are not represented.
+double plane_mean(const std::vector<double>& a) {
+    if (a.empty()) return 0.0;
+    double s=0.0; for(double v:a) s+=v; return s/(double)a.size();
+}
+void veiling_glare_mix(std::vector<double>& a, double g) {
+    if (a.empty() || g<=0.0) return;
+    double m=plane_mean(a);
+    for(double& v:a) v=(1.0-g)*v + g*m;
+}
 std::array<double,3> illuminant_eps(const std::string& illuminant, double temp, double mono_nm, double photons, double step) {
     auto gg=spectral::make_grid(step);
     std::vector<double> S = illuminant=="blackbody" ? spectral::spectrum_blackbody(gg,temp)
@@ -560,10 +577,12 @@ int main(int argc, char** argv) {
     double ca_strength=0.0; // lateral chromatic aberration: fractional radial R/B magnification
     bool diffraction_report=false; // Issue #2: FFT circular-aperture Airy diffraction report
     bool spike_report=false; // Issue #2: polygonal aperture diffraction spikes / Starburst report
+    bool glare_report=false; // Issue #9: veiling-glare wide-component + black-target metric report
     for (int i=1;i<argc;++i) {
         if (!std::strcmp(argv[i],"--test")) {test=true;continue;}
         if (!std::strcmp(argv[i],"--diffraction-report")) {diffraction_report=true;continue;}
         if (!std::strcmp(argv[i],"--spike-report")) {spike_report=true;continue;}
+        if (!std::strcmp(argv[i],"--glare-report")) {glare_report=true;continue;}
         if (!std::strcmp(argv[i],"--bench")) {bench=true;continue;}
         if (!std::strcmp(argv[i],"--ptc")) {ptc=true;continue;}
         if (!std::strcmp(argv[i],"--dark-sweep")) {dark_sweep=true;continue;}
@@ -999,6 +1018,34 @@ int main(int argc, char** argv) {
         }
         sensor_ok = sensor_ok && spike_ok;
         std::printf("spike_ok=%d\n",(int)spike_ok);
+        // Issue #9 wide veiling-glare full-average mixing: energy conservation, uniform-field
+        // identity, and the 1-black-pixel/100x100-white target ratio reproducing ~0.391%.
+        bool glare_ok=true;
+        {
+            const int GS=100; const double G=0.00391;
+            std::vector<double> f((size_t)GS*GS,1.0);
+            f[(size_t)(GS/2)*GS+(GS/2)]=0.0;
+            double s0=0.0; for(double v:f) s0+=v;
+            std::vector<double> m=f; veiling_glare_mix(m,G);
+            double s1=0.0; for(double v:m) s1+=v;
+            std::vector<double> u((size_t)GS*GS,0.7); veiling_glare_mix(u,G);
+            double udev=0.0; for(double v:u) udev=std::max(udev,std::abs(v-0.7));
+            double black=m[(size_t)(GS/2)*GS+(GS/2)];
+            double wsum=0.0; long long wn=0;
+            for(int y=0;y<GS;++y) for(int x=0;x<GS;++x){
+                if(x==GS/2 && y==GS/2) continue;
+                wsum+=m[(size_t)y*GS+x]; ++wn;
+            }
+            double white=wn?wsum/(double)wn:1.0;
+            double ratio=white>0.0? black/white : 0.0;
+            double flux_rel=s0>0.0? std::abs(s1-s0)/s0 : 1.0;
+            // finite-N (one black in 10000 white) full-average mix with G=0.00391 -> 0.39096%.
+            glare_ok = std::abs(ratio-0.0039096)<2e-6 && flux_rel<1e-9 && udev<1e-12 && white>0.99;
+            std::printf("glare black1/white=%.6g (%.4f%%) g=%.4g flux_rel=%.3g uniform_dev=%.2g glare_ok=%d\n",
+                ratio,100.0*ratio,G,flux_rel,udev,(int)glare_ok);
+        }
+        sensor_ok = sensor_ok && glare_ok;
+        std::printf("glare_ok=%d\n",(int)glare_ok);
         return (worst<.001 && periodic<1e-10 && constant<1e-10 && filtered<1e-10 && filtered_ref<1e-5 && sensor_ok)?0:1;
     }
     if (bench) {
@@ -1094,6 +1141,41 @@ int main(int argc, char** argv) {
         std::fprintf(stderr,"spike_report rule: even blades N -> N overlapping rays; odd N -> 2N rays (7->14). "
             "square FFT cross_spike_ratio=%.3g (axis vs diagonal gap per-pixel PSF energy, annulus 12..128 bins)\n",
             square_ratio);
+        return 0;
+    }
+    if (glare_report) {
+        // Issue #9 wide stray-light component + black-target metric (see veiling_glare_mix).
+        // Fixed reproducible conditions the #9 comment asks to hold constant when later
+        // comparing full ghost-path enumeration vs a wide/veil approximation: 100x100 linear
+        // field, white=1.0, black target=0, frame-mean mixing only, no extra off-screen/
+        // border light, no sensor noise/quantisation. G0 is the empirical wide-veil anchor:
+        // led-research exp.103 full-average store mix = 0.39096% black/white for one black
+        // pixel; Imatest EOS 20D (24-70 F2.8L @70mm F8, no-filter RAW) veiling glare 0.391%.
+        const int S=100; const double W=1.0, G0=0.00391;
+        std::fprintf(stderr,"glare_report fixed: field=%dx%d white=%.3g black_target=0 offscreen_extra=0 mixing=frame_mean g=%.5g (anchor 0.39096%% store / 0.391%% Imatest EOS20D)\n",
+            S,S,W,G0);
+        std::puts("target_px,target_area_frac,global_mean_in,target_level,white_level,glare_ratio_pct,flux_rel_err");
+        for(int t : {1,10,50}){
+            std::vector<double> f((size_t)S*S,W);
+            int x0=(S-t)/2, y0=(S-t)/2;
+            for(int y=y0;y<y0+t;++y) for(int x=x0;x<x0+t;++x) f[(size_t)y*S+x]=0.0;
+            double sum0=0.0; for(double v:f) sum0+=v;
+            double mean_in=sum0/(double)f.size();
+            veiling_glare_mix(f,G0);
+            double tsum=0.0,wsum=0.0; long long tn=0,wn=0;
+            for(int y=0;y<S;++y) for(int x=0;x<S;++x){
+                bool tgt=(x>=x0&&x<x0+t&&y>=y0&&y<y0+t);
+                double v=f[(size_t)y*S+x];
+                if(tgt){tsum+=v;++tn;} else {wsum+=v;++wn;}
+            }
+            double tlevel=tn?tsum/(double)tn:0.0, wlevel=wn?wsum/(double)wn:1.0;
+            double ratio=wlevel>0.0? tlevel/wlevel : 0.0;
+            double sum1=0.0; for(double v:f) sum1+=v;
+            double flux_rel=sum0>0.0? std::abs(sum1-sum0)/sum0 : 0.0;
+            double area=(double)t*(double)t/((double)S*S);
+            std::printf("%d,%.6g,%.6g,%.6g,%.6g,%.5f,%.3g\n",t,area,mean_in,tlevel,wlevel,100.0*ratio,flux_rel);
+        }
+        std::fprintf(stderr,"glare_report note: full-screen average mix is the WIDE component only; discrete ghost paths/Fresnel/coating/upper-bound omission are Issue #9 local-peak work. The ratio falls as black-target area grows because the frame mean drops; hold target area and off-screen light fixed in enumeration-vs-approximation comparisons.\n");
         return 0;
     }
     if (banding) {

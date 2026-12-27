@@ -63,6 +63,7 @@ CSVの各行は行番号、露光開始時刻（µs）、理想矩形波の時�
 | --ca | 横色収差（lateral CA）の強さ。R を (1+ca)、B を (1-ca)、G=1 の半径方向倍率で中心まわりにワープ（0=オフ） | 0 |
 | --diffraction-report | Issue #2 波動光学: 円形瞳 FFT 回折 PSF の Airy 第一暗環検証と F1.4–F22 の 2.44λN 表を stdout に出力（計測モード、要約は stderr） | なし |
 | --spike-report | Issue #2/Starburst: 多角形絞り（4/6/8辺）の FFT 回折光条と光条数則・十字スパイク比を stdout に出力（計測モード） | なし |
+| --glare-report | Issue #9: 広域 veiling-glare 全画面平均ミキシングと黒標的の迷光比（面積スイープ・フラックス保存）を固定条件で stdout に出力（計測モード） | なし |
 
 理想矩形波の時間積分は完全周期の積分と端の積分を足す。位相を含むため負の時刻にも対応する。残光はPWM入力に対する単一時定数の一次遅れを周期定常状態で解いた簡略モデル。`--tau-us 0` は残光なし。LEDと蛍光体の実測モデルではない。
 
@@ -335,6 +336,34 @@ Issue #2 の残り（Airy 円形コア・多角形光条ともに Issue は閉�
 - [Fraunhofer diffraction at straight-edged apertures (JOSA 69-5-765)](https://opg.optica.org/josa/abstract.cfm?uri=josa-69-5-765)
 - [What is the difference between Diffraction Spikes and Lens Flare? — Photo StackExchange](https://photo.stackexchange.com/questions/113534/what-is-the-difference-between-diffraction-spikes-and-lens-flare)
 - [Anamorphic Flare: Horizontal Streaks and Ghosts — Pro Gear DB](https://new-cinema.com/en/glossary/lens/anamorphic-flare/)
+
+### Veiling Glare / 迷光の広域成分（Issue #9 の第一段）
+
+ゴースト/フレア（Issue #9）のうち、レンズ内の離散的な多重反射経路（ローカルピーク）と、解像しない内部反射・散乱が画面に広く乗る広域成分（veiling glare）を分けて扱う。ここでは後者の極端な近似「全画面平均ミキシング」`veiling_glare_mix` を実装した。各画素の光の g をフレーム平均に置く `out=(1-g)in + g mean(in)` で、全画面一様なら mean=in で不変、総和も保存（`g·N·mean = g·sum(in)`）する。
+
+実測基準（Issue #9 コメントで共有）: Imatest の EOS 20D（24-70mm F2.8L、70mm F8、フィルタなし RAW）veiling glare **0.391%**、led-research 実験103 の全画面平均ミキシング近似（白100×100・黒1画素）で黒/白比 **0.39096%**。`g=0.00391` と有限 N（100×100 中 黒1）の補正で 0.39096% を再現する。
+
+`--glare-report` は、黒標的の面積と画面外/ボーダー光を固定した再現ハーネスを出す（100×100 線形・白=1・黒標的=0・フレーム平均のみ・追加の画面外光=0・ノイズ/量子化なし）。`g=0.00391` での黒標的/白レベル比（noiseless linear、決定論的）:
+
+| 黒標的 | 面積比 | フレーム平均 | 黒レベル | 白レベル | 迷光比 |
+|---|---|---|---|---|---|
+| 1×1 | 0.0001 | 0.9999 | 0.0039096 | 1.000000 | 0.39096% |
+| 10×10 | 0.01 | 0.99 | 0.0038709 | 0.999961 | 0.38711% |
+| 50×50 | 0.25 | 0.75 | 0.0029325 | 0.999023 | 0.29354% |
+
+黒標的が大きくなるとフレーム平均が下がり、黒に乗る広域 veil と白レベルが変わって比が下がる。Issue #9 コメントの提案どおり、全反射経路の列挙と広域近似を比較するときは黒標的面積と画面外光を固定し、ローカルピーク（ゴースト/コーティング波長）の省略誤差と広域成分の損失を分けて記録する。`--test` に `glare_ok` を固定（1黒画素/白比 ≈0.0039096、フラックス保存誤差 <1e-9、一様面 dev <1e-12、白レベル>0.99、rng なし）。
+
+```sh
+./pwm --glare-report
+./pwm --test   # glare_ok=1
+```
+
+Issue #9 の残り（このコミットでは閉じない）: レンズ内二回反射の全列挙、Fresnel/薄膜コーティングの波長依存、入射光束と反射率/透過率の上界による除外経路の寄与評価、高輝度点光源を動かした全列挙 vs 近似の省略率/時間/総光束誤差/局所ピーク誤差の別々の報告。これらは多枚レンズの処方/光線経路データ（Issue #1/#7）を前提とする。ここで入れたのは、コメント自身が「個々の内部反射経路やゴーストを同定できない小黒標的への近似」と位置づけた広域ミキシング成分と、その比較・記録メトリクスの土台である。
+
+参考（Issue #9 コメントで共有された実測基準）:
+
+- [Imatest Veiling Glare（EOS 20D, 24-70mm F2.8L @70mm F8, no-filter RAW: 0.391%）](https://docs.imatest.com/2020.2/veilingglare)
+- [led-research 実験103-facets note（全画面平均ミキシング 0.39096%、camera-research 0107c16 ビルドで HAIP BlackBox 公開測定と比較）](https://github.com/lagmajin/led-research/blob/b2cb318/experiments/simulation/103-facets/note.md)
 
 ## 実験記録
 
