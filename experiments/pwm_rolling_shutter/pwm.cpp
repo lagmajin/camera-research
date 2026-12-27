@@ -316,6 +316,61 @@ void apply_chromatic_aberration(std::vector<std::array<double,3>>& rgb, int w, i
     }
     rgb.swap(out);
 }
+// ---- Wave-optics diffraction (Issue #2): FFT Fraunhofer PSF of a circular pupil ----
+// Separable 2D radix-2 FFT built from the existing 1D fft(); n must be a power of two.
+std::vector<std::complex<double>> fft2(std::vector<std::complex<double>> a, int n) {
+    for(int y=0;y<n;++y){
+        std::vector<std::complex<double>> r(n);
+        for(int x=0;x<n;++x) r[x]=a[(size_t)y*n+x];
+        r=fft(r);
+        for(int x=0;x<n;++x) a[(size_t)y*n+x]=r[x];
+    }
+    for(int x=0;x<n;++x){ // columns: gather -> 1D FFT -> scatter
+        std::vector<std::complex<double>> c(n);
+        for(int y=0;y<n;++y) c[y]=a[(size_t)y*n+x];
+        c=fft(c);
+        for(int y=0;y<n;++y) a[(size_t)y*n+x]=c[y];
+    }
+    return a;
+}
+struct AiryResult {
+    int n=0, a_px=0; long long open_count=0;
+    double r_min_px=0, r_pred_px=0, flux=0; bool found=false;
+};
+// Circular hard-aperture complex pupil (amplitude 1, zero wavefront aberration v1) ->
+// FFT intensity PSF radial profile. Pupil radius a_px samples; fill D/W = 2 a_px/n.
+// Airy first dark ring is at angular radius 1.22 lambda/D, i.e. FFT frequency bin
+// k1 = 1.22 W/D = 0.61 n/a_px (diameter 2.44 lambda N_f in the sensor plane).
+AiryResult airy_diffraction(int n, int a_px) {
+    AiryResult res; res.n=n; res.a_px=a_px;
+    std::vector<std::complex<double>> pupil((size_t)n*n, {0.0,0.0});
+    double cc=(n-1)*0.5;
+    for(int y=0;y<n;++y) for(int x=0;x<n;++x){
+        double dx=x-cc, dy=y-cc;
+        if(dx*dx+dy*dy <= (double)a_px*a_px){ pupil[(size_t)y*n+x]={1.0,0.0}; ++res.open_count; }
+    }
+    auto F=fft2(pupil,n);
+    std::vector<double> prof(n/2+1,0.0);
+    std::vector<long long> cnt(n/2+1,0);
+    double flux=0.0;
+    for(int y=0;y<n;++y) for(int x=0;x<n;++x){
+        const std::complex<double>& v=F[(size_t)y*n+x];
+        double I=v.real()*v.real()+v.imag()*v.imag();
+        flux+=I;
+        int fy=y<n/2?y:y-n, fx=x<n/2?x:x-n; // signed frequency bins about DC
+        int r=(int)std::floor(std::sqrt((double)fx*fx+(double)fy*fy)+0.5);
+        if(r>=0 && r<=n/2){ prof[r]+=I; ++cnt[r]; }
+    }
+    for(int r=0;r<=n/2;++r) if(cnt[r]>0) prof[r]/=(double)cnt[r];
+    res.flux=flux;
+    res.r_pred_px=0.61*(double)n/(double)a_px;
+    // First radial valley (dark ring): profile stops decreasing and next annulus rises.
+    for(int r=4;r<n/4-1;++r){
+        if(prof[r]<=0.0 || prof[r-1]<=0.0) continue;
+        if(prof[r] < prof[r-1] && prof[r+1] > prof[r]){ res.r_min_px=(double)r; res.found=true; break; }
+    }
+    return res;
+}
 std::array<double,3> illuminant_eps(const std::string& illuminant, double temp, double mono_nm, double photons, double step) {
     auto gg=spectral::make_grid(step);
     std::vector<double> S = illuminant=="blackbody" ? spectral::spectrum_blackbody(gg,temp)
@@ -436,8 +491,10 @@ int main(int argc, char** argv) {
     double illum_temp=6500, illum_mono=550, photons_per_sec=1e8, spec_step=5.0;
     std::string psf_mode="none"; double f_number=2.8, pixel_pitch_um=1.0, psf_sigma_px=1.0;
     double ca_strength=0.0; // lateral chromatic aberration: fractional radial R/B magnification
+    bool diffraction_report=false; // Issue #2: FFT circular-aperture Airy diffraction report
     for (int i=1;i<argc;++i) {
         if (!std::strcmp(argv[i],"--test")) {test=true;continue;}
+        if (!std::strcmp(argv[i],"--diffraction-report")) {diffraction_report=true;continue;}
         if (!std::strcmp(argv[i],"--bench")) {bench=true;continue;}
         if (!std::strcmp(argv[i],"--ptc")) {ptc=true;continue;}
         if (!std::strcmp(argv[i],"--dark-sweep")) {dark_sweep=true;continue;}
@@ -846,6 +903,21 @@ int main(int argc, char** argv) {
         }
         sensor_ok = sensor_ok && ca_ok;
         std::printf("ca_ok=%d\n",(int)ca_ok);
+        // Issue #2 wave-optics: FFT circular-pupil Airy PSF first dark ring vs 1.22 lambda/D
+        // (FFT bin radius 0.61 n/a) and unnormalized-FFT Parseval flux conservation.
+        bool wave_ok=true;
+        {
+            AiryResult w=airy_diffraction(512,32);
+            double parseval=(double)512*512*(double)w.open_count;
+            double flux_rel=w.flux>0.0 ? std::abs(w.flux-parseval)/parseval : 1.0;
+            double ring_rel=(w.found && w.r_pred_px>0.0) ? std::abs(w.r_min_px/w.r_pred_px-1.0) : 1.0;
+            // Observed FFT/bin discretisation error is ~2.5% on the 512/32 grid; guard at 8%.
+            wave_ok = w.found && w.open_count>0 && ring_rel<0.08 && flux_rel<1e-8;
+            std::printf("waveopt ring_meas=%.3f ring_pred=%.3f ring_rel=%.4g parseval_rel=%.3g open=%lld wave_ok=%d\n",
+                w.r_min_px,w.r_pred_px,ring_rel,flux_rel,w.open_count,(int)wave_ok);
+        }
+        sensor_ok = sensor_ok && wave_ok;
+        std::printf("wave_ok=%d\n",(int)wave_ok);
         return (worst<.001 && periodic<1e-10 && constant<1e-10 && filtered<1e-10 && filtered_ref<1e-5 && sensor_ok)?0:1;
     }
     if (bench) {
@@ -899,6 +971,30 @@ int main(int argc, char** argv) {
             }
         }
         std::fprintf(stderr,"quant_fit crossover_bits=%d read_noise_e=%.9g full_well_e=%.9g samples=%d\n",crossover,read_noise,full_well,ptc_samples);
+        return 0;
+    }
+    if (diffraction_report) {
+        // Issue #2 wave-optics: FFT Fraunhofer PSF of a circular pupil vs Airy 2.44 lambda N.
+        const int DN=512, DA=32; const double lam_nm=550.0, fill=2.0*DA/DN;
+        AiryResult a=airy_diffraction(DN,DA);
+        double parseval=(double)DN*DN*(double)a.open_count; // unnormalized 2D FFT: sum|F|^2 = n^2 Nopen
+        double flux_rel = a.flux>0.0 ? std::abs(a.flux-parseval)/parseval : 1.0;
+        double ring_rel = (a.found && a.r_pred_px>0.0) ? std::abs(a.r_min_px/a.r_pred_px-1.0) : 1.0;
+        std::printf("diffraction_fft n=%d pupil_radius_px=%d fill=%.6g open=%lld lambda_nm=%.0f\n",
+            DN,DA,fill,a.open_count,lam_nm);
+        std::printf("airy_first_dark_ring fft_measured_r_px=%.4g predicted_r_px=%.4g ring_rel_err=%.4g found=%d\n",
+            a.r_min_px,a.r_pred_px,ring_rel,(int)a.found);
+        std::printf("parseval flux=%.9g expected=%.9g rel_err=%.3g\n",a.flux,parseval,flux_rel);
+        std::puts("f_number,lambda_nm,airy_diameter_um_2.44lambdaN,fft_derived_diameter_um,focal_sample_spacing_um_per_px,ring_r_px");
+        for(double Nf : {1.4,2.0,2.8,4.0,5.6,8.0,11.0,16.0,22.0}){
+            double lam_um=lam_nm*1e-3;
+            double d_analytic=2.44*lam_um*Nf;               // Airy first-zero diameter, sensor plane, um
+            double dx_um=lam_um*Nf*fill;                   // FFT focal-plane sample spacing, um/bin
+            double d_fft=2.0*a.r_min_px*dx_um;              // measured ring via FFT physical scale
+            std::printf("%.2g,%.0f,%.6g,%.6g,%.6g,%.4g\n",Nf,lam_nm,d_analytic,d_fft,dx_um,a.r_min_px);
+        }
+        std::fprintf(stderr,"diffraction_report ring_px=%.3g pred_px=%.3g ring_rel=%.4g parseval_rel=%.3g found=%d\n",
+            a.r_min_px,a.r_pred_px,ring_rel,flux_rel,(int)a.found);
         return 0;
     }
     if (banding) {

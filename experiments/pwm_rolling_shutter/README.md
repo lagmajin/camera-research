@@ -61,6 +61,7 @@ CSVの各行は行番号、露光開始時刻（µs）、理想矩形波の時�
 | --pixel-pitch-um | 画素ピッチ [µm]（PSF幅を µm→画素に換算するスケール） | 1.0 |
 | --psf-sigma-px | gaussianモードのPSF標準偏差 [画素] | 1.0 |
 | --ca | 横色収差（lateral CA）の強さ。R を (1+ca)、B を (1-ca)、G=1 の半径方向倍率で中心まわりにワープ（0=オフ） | 0 |
+| --diffraction-report | Issue #2 波動光学: 円形瞳 FFT 回折 PSF の Airy 第一暗環検証と F1.4–F22 の 2.44λN 表を stdout に出力（計測モード、要約は stderr） | なし |
 
 理想矩形波の時間積分は完全周期の積分と端の積分を足す。位相を含むため負の時刻にも対応する。残光はPWM入力に対する単一時定数の一次遅れを周期定常状態で解いた簡略モデル。`--tau-us 0` は残光なし。LEDと蛍光体の実測モデルではない。
 
@@ -292,6 +293,21 @@ Windows/MSVC、128×128・blocks bayer・6500K・seed42 の一実行（ショッ
       --width 256 --height 256 --seed 42 --ca 0.01
 ./pwm --test   # optics_ok=1, ca_ok=1
 ```
+
+### 波動回折 PSF（FFT Airy、Issue #2 の着手）
+
+`--psf diffract` の Gaussian コア近似とは別に、複素瞳関数を FFT してフラウンホーファ回折 PSF を求める解析・検証モード `--diffraction-report` を追加した（Issue #2「回折と干渉を含む波動光学モデルで光条と解像度を予測する」の第一段）。現状は**収差ゼロの円形ハードアパーチャ・単色 550nm のみ**で、瞳半径 a=32 sample・FFT 512・開口 fill D/W=0.125。既存の 1D `fft()` を行・列の分離 2D FFT（`fft2`）にして強度 PSF と動径プロファイルを出し、Airy の第一暗環を動径最小値として測る。
+
+Airy の第一暗環は角度半径 1.22λ/D、センサ面で直径 2.44λN（N=F値）。FFT 周波数ビンでは k1=1.22 W/D=0.61 n/a（この格子では 9.76 bin）になる。実測は **r=10.00 bin（予測 9.76、誤差 2.5%）**、未規格化 2D FFT の Parseval 則フラックス保存誤差は **3.1e-14**（丸め誤差程度、開口サンプル 3228）。`--diffraction-report` は F1.4〜F22 の表を stdout に出す。550nm の Airy 直径は F1.4=1.88µm → F22=29.5µm と N に線形比例し、FFT 物理スケール Δx=λN·fill から換算した FFT 由来直径（1.93→30.25µm）とも ~2.5% で一致する（Windows/MSVC、決定論的・rng なしの一実行）。
+
+`--test` に `wave_ok` を固定: 第一暗環が 0.61 n/a の ±8% 以内、Parseval 相対誤差 <1e-8、開口サンプル数 >0。全テスト緑。
+
+```sh
+./pwm --diffraction-report   # FFT Airy 検証 + F1.4-F22 の 2.44λN 表（stdout）、要約は stderr
+./pwm --test                 # wave_ok=1
+```
+
+Issue #2 の残り（このコミットでは Issue を閉じない）: 複素瞳への**波面収差係数**、**多角形絞りと回折光条/Starburst**、複数波長（広帯域）、MTF と格子解像度ごとの総光量誤差・計算時間、そして FFT で得た PSF の画像経路（`--psf` 畳み込み）への統合。円形・単色・収差なしの解析 Airy 解検証が、それらの基準になる。
 
 ## 実験記録
 
