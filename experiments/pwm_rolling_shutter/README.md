@@ -464,6 +464,41 @@ build\pwm\Release\camera_pwm.exe --psf-compress-report  # ランク別 RMS/フ�
 
 Sources・設計・アクセス状況は [`PSF_LOW_RANK_RESEARCH.md`](PSF_LOW_RANK_RESEARCH.md)（arxiv [1401.7642](https://arxiv.org/abs/1401.7642) / [HAIP DOI 10.25835/yu47lho4](https://doi.org/10.25835/yu47lho4) / [led-research 103 note @b2cb318](https://github.com/lagmajin/led-research/blob/b2cb318/experiments/simulation/103-facets/note.md) / [Imatest veiling](https://docs.imatest.com/2020.2/veilingglare)）。
 
+### 波面収差 PSF と Strehl/Marechal（Issue #2 の波面収差項）
+
+`airy_diffraction` の「零波面収差・振幅 1 の瞳」を拡張し、位相のみの円形瞳に RMS 規格化 Zernike の defocus `Z20=√3(2ρ²−1)` と一次球面収差 `Z40=√5(6ρ⁴−6ρ²+1)` を追加した（`wavefront_psf`）。係数 `d,s` は波長単位の RMS 波面誤差で、瞳関数は `exp(i·2π(d Z20 + s Z40))`。FFT 強度 PSF のピーク比を Strehl 比として、`--wavefront-report`（既定オフ）と `--test` の `wavefront_ok` で固定する。既存の `airy_diffraction`/`wave_ok` と既定の画像・RNG 経路は不変（全 `*_ok=1`、終了コード 0）。
+
+物理的な裏取り（[Strehl ratio — Wikipedia](https://en.wikipedia.org/wiki/Strehl_ratio)、[Zernike polynomials — Wikipedia](https://en.wikipedia.org/wiki/Zernike_polynomials) / [U. Arizona Noll 規格化](https://webs.optics.arizona.edu/gsmith/Zernike.html)）:
+
+- 位相のみの瞳は透過エネルギーを変えないため、Parseval 則 `Σ|F|² = n² Nopen` は収差量によらず保存される（実測 `flux_rel` は全水準で ~1e-14）。零収差の DC ピークは `Nopen²`（`peak0/open²=1.000000`）。
+- Strehl 比は `S = |⟨e^{iφ}⟩|² = 収差時ピーク / 回折限界ピーク`。小収差では Marechal/Ruze 近似 `S ≈ exp(−σ_φ²) = exp(−(2πd)²)`（`σ_φ` は RMS 位相）。Strehl > 0.8 が "diffraction-limited" のよく使われる目安。
+
+`--wavefront-report`（512/32、defocus RMS 掃引、球面収差 s=0）の実測:
+
+| d [waves RMS] | Strehl 実測 | Marechal `exp(−(2πd)²)` | Parseval rel |
+|---:|---:|---:|---:|
+| 0.00 | 1.00000 | 1.00000 | 3.1e-14 |
+| 0.02 | 0.98420 | 0.98433 | 3.8e-14 |
+| 0.04 | 0.93800 | 0.93879 | 1.2e-14 |
+| 0.07 | 0.81980 | 0.82412 | 1.5e-14 |
+| 0.10 | 0.66063 | 0.67383 | 8.6e-15 |
+| 0.15 | 0.37106 | 0.41137 | 3.3e-14 |
+| 0.20 | 0.14023 | 0.20615 | 1.8e-14 |
+
+高 Strehl 域（d≤0.07、S>0.8）では Marechal とほぼ一致（0.04: 0.938 vs 0.939、0.07: 0.820 vs 0.824）。大収差・低 Strehl 域では近似が外れる（d=0.20: 実測 0.140 vs Marechal 0.206）。これは Marechal/Ruze が高 Strehl の補正系向けの近似であるという文献上の限界どおりで、隠さず表と report 注記に記録した。`wavefront_ok` は Parseval 保存・零収差ピーク規格化・S(0)=1・Strehl 単調減少・`|S(0.04)−Marechal|<0.05` を決定論的（RNG なし）に検査する。
+
+限界: 単一波長・スカラー回折で defocus と一次球面収差のみ。球面収差係数 `s` は `wavefront_psf` コアにあるが report 掃引/CLI 画像経路は defocus のみ。高次 Zernike、画角/色収差、FFT PSF の画像パイプライン統合、OTF/MTF の解析解突合は Issue #2 の残課題。実レンズの処方ではなく、Strehl が意味を持つのは回折限界に近い補正系に限られる（Wikipedia Limitations）研究 proxy。Issue #2 は開いたまま `Refs #2`（クローズ/コメント投稿なし）。
+
+再現:
+
+```sh
+cmake --build build/pwm --config Release
+build\pwm\Release\camera_pwm.exe --test                 # wavefront_ok=1 を含む全 *_ok=1、終了コード 0
+build\pwm\Release\camera_pwm.exe --wavefront-report    # Strehl/Marechal/Parseval 表
+```
+
+Sources: [Strehl ratio — Wikipedia](https://en.wikipedia.org/wiki/Strehl_ratio)（Marechal/Ruze `S≈e^{−σ²}`、S>0.8 基準、Mahajan JOSA 1983 [DOI 10.1364/JOSA.73.000860](https://doi.org/10.1364/JOSA.73.000860)、Maréchal 1947）、[Zernike polynomials — Wikipedia](https://en.wikipedia.org/wiki/Zernike_polynomials) / [Zernike Polynomials — U. Arizona (Noll, RMS=1)](https://webs.optics.arizona.edu/gsmith/Zernike.html) / [janssen Zernike guide（球面収差形）](https://janssen.readthedocs.io/en/latest/guides/zernike.html)。
+
 ## 実験記録
 
 Linux、GCC 14.2、`-O3` の一実行。`./pwm --test` の乱数シードは42。

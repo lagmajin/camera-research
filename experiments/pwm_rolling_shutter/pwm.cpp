@@ -635,6 +635,97 @@ AiryResult airy_diffraction(int n, int a_px) {
     }
     return res;
 }
+// ---- Wavefront aberration PSF / Strehl (Issue #2): Zernike defocus + primary spherical ----
+// RMS-normalized OSA Zernike modes over the unit pupil (piston-free, <Z^2>=1 by construction):
+//   defocus   Z20 = sqrt(3) (2 rho^2 - 1)
+//   spherical Z40 = sqrt(5) (6 rho^4 - 6 rho^2 + 1)
+// Coefficients d,s are RMS wavefront error in WAVES; phase = 2*pi*(d Z20 + s Z40). The pupil is
+// phase-only (amplitude 1 inside the same circular aperture as airy_diffraction), so total
+// transmitted energy is Parseval-conserved for any aberration while the on-axis peak falls,
+// giving the Strehl ratio. Scalar single-wavelength diffraction research proxy, NOT a calibrated
+// lens prescription (no field/chromatic/higher-order Zernike; Strehl is meaningful near the
+// diffraction limit only). Sources in README / PSF_LOW_RANK_RESEARCH.md.
+struct WfPsf {
+    long long open=0;
+    double flux=0.0, parseval=0.0, flux_rel=1.0;
+    double peak=0.0; // max |FFT pupil|^2; for a centered on-axis pupil this is the DC bin
+};
+WfPsf wavefront_psf(int n, int a_px, double defocus_waves, double sph_waves) {
+    WfPsf r;
+    const double PI=std::acos(-1.0);
+    const double cc=(n-1)*0.5;
+    std::vector<std::complex<double>> pupil((size_t)n*n, {0.0,0.0});
+    for(int y=0;y<n;++y) for(int x=0;x<n;++x){
+        double dx=x-cc, dy=y-cc;
+        double r2=dx*dx+dy*dy;
+        if(r2 <= (double)a_px*a_px){
+            double rho2 = r2/((double)a_px*a_px); // (r/a)^2 in [0,1] inside the pupil
+            double z20 = std::sqrt(3.0)*(2.0*rho2 - 1.0);
+            double z40 = std::sqrt(5.0)*(6.0*rho2*rho2 - 6.0*rho2 + 1.0);
+            double phase = 2.0*PI*(defocus_waves*z20 + sph_waves*z40);
+            pupil[(size_t)y*n+x] = {std::cos(phase), std::sin(phase)};
+            ++r.open;
+        }
+    }
+    auto F=fft2(pupil,n);
+    r.parseval=(double)n*n*(double)r.open; // unnormalized 2D FFT: sum|F|^2 = n^2 sum|p|^2 = n^2 Nopen
+    for(size_t i=0;i<F.size();++i){
+        double I=F[i].real()*F[i].real()+F[i].imag()*F[i].imag();
+        r.flux+=I;
+        if(I>r.peak) r.peak=I;
+    }
+    r.flux_rel = r.parseval>0.0 ? std::abs(r.flux-r.parseval)/r.parseval : 1.0;
+    return r;
+}
+struct WavefrontResult {
+    bool ok=false;
+    int n=0, a_px=0;
+    double flux_rel_max=1.0;
+    double peak0_over_open2=0.0; // zero-aberration peak must equal Nopen^2 (DC coherent sum)
+    double s04=0.0, marechal04=0.0, s07=0.0;
+};
+static WavefrontResult run_wavefront_demo() {
+    WavefrontResult R;
+    const int n=256, a=16; // same a/n=1/16 pupil fill as the Airy report, fast for --test
+    const double PI=std::acos(-1.0);
+    R.n=n; R.a_px=a;
+    WfPsf z0=wavefront_psf(n,a,0.0,0.0);
+    double peak0=z0.peak;
+    R.peak0_over_open2 = z0.open>0 ? peak0/((double)z0.open*(double)z0.open) : 0.0;
+    R.flux_rel_max = z0.flux_rel;
+    auto measure=[&](double d){
+        WfPsf w=wavefront_psf(n,a,d,0.0);
+        R.flux_rel_max=std::max(R.flux_rel_max, w.flux_rel);
+        return peak0>0.0 ? w.peak/peak0 : 0.0;
+    };
+    double s0=measure(0.0);
+    R.s04=measure(0.04);
+    R.s07=measure(0.07);
+    R.marechal04=std::exp(-std::pow(2.0*PI*0.04,2.0)); // exp(-sigma_phase^2), sigma_phase=2pi d
+    R.ok = R.flux_rel_max<1e-9
+        && std::abs(R.peak0_over_open2-1.0)<1e-6
+        && std::abs(s0-1.0)<1e-9
+        && R.s04 < 1.0-1e-6
+        && R.s07 < R.s04
+        && std::abs(R.s04-R.marechal04)<0.05; // Marechal is a high-Strehl approximation
+    return R;
+}
+static void print_wavefront_report() {
+    const int n=512, a=32;
+    const double PI=std::acos(-1.0);
+    WfPsf z0=wavefront_psf(n,a,0.0,0.0);
+    double peak0=z0.peak;
+    std::puts("wavefront aberration PSF (Issue #2): RMS-normalized Zernike defocus Z20=sqrt3(2rho^2-1), spherical Z40=sqrt5(6rho^4-6rho^2+1); phase=2pi(d Z20 + s Z40); phase-only pupil, Parseval energy conserved");
+    std::printf("n=%d pupil_radius_px=%d open=%lld peak0=%.6g parseval_rel0=%.2g\n", n,a,z0.open,peak0,z0.flux_rel);
+    std::puts("defocus_rms_waves,strehl_measured,marechal_exp_minus_(2pi d)^2,parseval_rel");
+    for(double d : {0.0,0.02,0.04,0.07,0.10,0.15,0.20}){
+        WfPsf w=wavefront_psf(n,a,d,0.0);
+        double strehl = peak0>0.0 ? w.peak/peak0 : 0.0;
+        double marechal = std::exp(-std::pow(2.0*PI*d,2.0));
+        std::printf("%.3g,%.5f,%.5f,%.2g\n", d, strehl, marechal, w.flux_rel);
+    }
+    std::fprintf(stderr,"wavefront_report note: Strehl=|<exp(i phi)>|^2=peak/peak_diffraction_limited; Marechal/Ruze S~exp(-sigma_phase^2) and Strehl>0.8 is the common diffraction-limited criterion; single-wavelength scalar diffraction with defocus+primary spherical only, not a calibrated lens prescription (no field/chromatic/higher-order Zernike, no image-path PSF integration yet). Refs #2.\n");
+}
 // ---- Polygonal aperture diffraction spikes (Issue #2 continued; Starburst/Spikes) ----
 // Regular N-gon complex pupil, circumradius R samples, amplitude 1 inside / 0 outside.
 // Edge normals at alpha_i = rotation + i*2pi/N, apothem a=R cos(pi/N); a ray at angle th
@@ -897,6 +988,7 @@ int main(int argc, char** argv) {
     bool glare_report=false; // Issue #9: veiling-glare wide-component + black-target metric report
     bool mtf_report=false; // Issue #2: diffraction-limited MTF / resolution report
     bool psf_compress_report=false; // Issue #3: synthetic low-rank PSF/SVD compression research report
+    bool wavefront_report=false; // Issue #2: Zernike wavefront aberration PSF / Strehl report
     for (int i=1;i<argc;++i) {
         if (!std::strcmp(argv[i],"--test")) {test=true;continue;}
         if (!std::strcmp(argv[i],"--diffraction-report")) {diffraction_report=true;continue;}
@@ -904,6 +996,7 @@ int main(int argc, char** argv) {
         if (!std::strcmp(argv[i],"--glare-report")) {glare_report=true;continue;}
         if (!std::strcmp(argv[i],"--mtf-report")) {mtf_report=true;continue;}
         if (!std::strcmp(argv[i],"--psf-compress-report")) {psf_compress_report=true;continue;}
+        if (!std::strcmp(argv[i],"--wavefront-report")) {wavefront_report=true;continue;}
         if (!std::strcmp(argv[i],"--bench")) {bench=true;continue;}
         if (!std::strcmp(argv[i],"--ptc")) {ptc=true;continue;}
         if (!std::strcmp(argv[i],"--dark-sweep")) {dark_sweep=true;continue;}
@@ -1478,6 +1571,13 @@ int main(int argc, char** argv) {
             pc.ee_orig,pc.ee_r2,pc.const_dev,(int)pc.centroid_helper_ok,(int)pc.ok);
         sensor_ok = sensor_ok && pc.ok;
         std::printf("psf_compress_ok=%d\n",(int)pc.ok);
+        // Wavefront aberration / Strehl core (Issue #2): phase-only Zernike pupil, Parseval
+        // energy conservation, monotonic Strehl loss with defocus, Marechal small-aberration.
+        WavefrontResult wf=run_wavefront_demo();
+        std::printf("wavefront strehl04=%.3f marechal04=%.3f strehl07=%.3f fluxrel=%.1e peak0/open2=%.6f wavefront_ok=%d\n",
+            wf.s04,wf.marechal04,wf.s07,wf.flux_rel_max,wf.peak0_over_open2,(int)wf.ok);
+        sensor_ok = sensor_ok && wf.ok;
+        std::printf("wavefront_ok=%d\n",(int)wf.ok);
         return (worst<.001 && periodic<1e-10 && constant<1e-10 && filtered<1e-10 && filtered_ref<1e-5 && sensor_ok)?0:1;
     }
     if (bench) {
@@ -1633,6 +1733,11 @@ int main(int argc, char** argv) {
     if (psf_compress_report) {
         // Issue #3 data-independent low-rank PSF/SVD research core (synthetic bank only).
         print_psf_compress_report();
+        return 0;
+    }
+    if (wavefront_report) {
+        // Issue #2 Zernike wavefront aberration PSF / Strehl + Marechal report (research proxy).
+        print_wavefront_report();
         return 0;
     }
     if (banding) {
