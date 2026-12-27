@@ -65,6 +65,7 @@ CSVの各行は行番号、露光開始時刻（µs）、理想矩形波の時�
 | --spike-report | Issue #2/Starburst: 多角形絞り（4/6/8辺）の FFT 回折光条と光条数則・十字スパイク比を stdout に出力（計測モード） | なし |
 | --glare-report | Issue #9: 広域 veiling-glare 全画面平均ミキシングと黒標的の迷光比（面積スイープ・フラックス保存）を固定条件で stdout に出力（計測モード） | なし |
 | --mtf-report | Issue #2: 回折制限 MTF（円形瞳 OTF）のカットオフ・MTF50・Nyquist 関係を F1.4–F22 で stdout に出力（計測モード） | なし |
+| --vignetting | 自然周辺光量低下（cos⁴ 則）の隅半画角 [deg]。0=オフ。CFA 前の線形光学像に乗算（機械/瞳孔/テレセントリックは未モデル） | 0 |
 
 理想矩形波の時間積分は完全周期の積分と端の積分を足す。位相を含むため負の時刻にも対応する。残光はPWM入力に対する単一時定数の一次遅れを周期定常状態で解いた簡略モデル。`--tau-us 0` は残光なし。LEDと蛍光体の実測モデルではない。
 
@@ -387,6 +388,33 @@ Issue #2 の残り（Airy/Spike/MTF とも Issue は閉じない）: FFT PSF か
 - [Spatial cutoff frequency — Wikipedia](https://en.wikipedia.org/wiki/Spatial_cutoff_frequency)
 - [MTF — Telescope Optics（OTF は正規化した射出瞳自己相関）](https://telescope-optics.net/mtf.htm)
 - [Diffraction, Optimum Aperture, and Defocus — Imatest](https://www.imatest.com/imaging/diffraction-and-optimum-aperture/)
+
+### レンズ周辺光量低下（Vignetting、cos⁴ 則）
+
+`--vignetting <deg>` は、レンズの自然周辺光量低下を線形光の CFA 前光学像に対する乗算マスクとして加える（`apply_vignetting`）。理想的な写真レンズでケラレが無いとき、像面照度は中心 E0 に対して `E(θ)/E(0)=cos⁴ θ`（θ は光軸と主光線のなす角、cosine-fourth law）。像面半径 r と焦点距離 f では `cos θ=f/√(f²+r²)` なので `(1+(r/f)²)^(-2)` とも等価。実装では画面中心から正規化半径 rn=r/r_corner（0→1）に θ_corner×rn を線形割当し、`cos(θ)^4` を掛ける。これは f とセンサ寸法に依存する厳密な rectilinear 幾何 `θ=atan(r/f)` の正規化 proxy で、絶対 mm 幾何は実機レンズ/RAW 比較（Issue #10 の周辺光量、#1/#7 のレンズデータ）と接続する将来課題。`--vignetting 0`（既定）は完全オフで、マスクも rng も消費しないため既存画像出力とビット同一。
+
+主光線角 θ_corner に対する隅の相対照度 `cos⁴ θ`（決定論的な解析値）:
+
+| θ_corner | 10° | 20° | 30° | 40° | 50° |
+|---|---|---|---|---|---|
+| 隅の相対照度 | 0.941 | 0.780 | 0.563 | 0.344 | 0.171 |
+
+v1 は **natural（幾何 cos⁴）成分のみ**で、機械的ケラレ（フード/鏡筒/絞りによる遮蔽）、瞳孔収差・射出/入射瞳角の差による補正、テレセントリック/マイクロレンズ（pixel）シェーディングと色付き、被写界深度内のボケとの結合は未モデル。これらは実レンズ処方・光線経路（Issue #1/#7）と実機 RAW・センサ幾何（Issue #10）を前提とする。
+
+`--test` に `vig_ok` を固定（決定論的・rng なし、65×65・30°）: 中心画素=1、隅=cos(30°)^4=0.5625、中心→隅で単調非増加、4隅が対称。Windows/MSVC・128×128・blocks bayer・seed42 の煙テストでは、vignetting オフ mean_dn=332.573（既存と不変）、`--vignetting 30` で mean_dn=274.213（周辺減光、飽和 0%・エラーなし）。mean_dn はシーン/ノイズ依存の参考値で、厳密な再現検証は rng なしの上記単体テスト。
+
+```sh
+./pwm --raw16 vig.raw --color-model bayer --scene-pattern blocks --demosaic \
+      --width 256 --height 256 --seed 42 --vignetting 30
+./pwm --test   # vig_ok=1
+```
+
+参考（ネット検索で確認）:
+
+- [The cosine-fourth-power law of illumination — NIST J. Res. 39:213](https://nvlpubs.nist.gov/nistpubs/jres/39/jresv39n3p213_A1b.pdf)
+- [Derivation of the "Cosine Fourth" Law for Falloff of Illuminance — D. Kerr](http://www.dougkerr.net/Pumpkin/articles/Cosine_Fourth_Falloff.pdf)
+- [Vignetting Correction: natural / pixel / optical / mechanical の4成分 — UCSD CSE252A](https://cseweb.ucsd.edu/classes/fa11/cse252A-a/hw1/vignetting_correction.pdf)
+- [Lens Vignetting: natural/optical/mechanical/pixel の原因と影響 — TechNexion](https://www.technexion.com/resources/lens-vignetting-everything-you-need-to-know/)
 
 ## 実験記録
 

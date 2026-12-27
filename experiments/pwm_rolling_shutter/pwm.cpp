@@ -481,6 +481,31 @@ double diffraction_mtf50_x() {
     }
     return (lo+hi)*0.5;
 }
+// Natural lens vignetting (Issue #10 peripheral-illumination metric; #7 lens model).
+// Ideal cosine-fourth law E(r)/E(0)=cos^4(theta) for the chief-ray field angle theta
+// (NIST radiometry / cos4 law; image-plane form (1+(r/f)^2)^-2). theta(r) is mapped linearly
+// from normalised image radius (0 centre -> theta_corner at the half-diagonal); the exact
+// rectilinear geometry theta=atan(r/f) needs focal length + sensor dimensions and is deferred
+// to real-lens/RAW comparison (Issues #1/#7/#10). Multiplicative achromatic pre-CFA lens-shading
+// mask on the linear optical image. Mechanical barrel/hood clipping, pupil aberration and
+// telecentric microlens/pixel shading are NOT modelled. theta_corner<=0 is identity (off).
+void apply_vignetting(std::vector<std::array<double,3>>& rgb, int w, int h, double corner_angle_deg) {
+    if (corner_angle_deg<=0.0 || rgb.empty() || w<=0 || h<=0) return;
+    const double PI=std::acos(-1.0);
+    double th_corner=corner_angle_deg*PI/180.0;
+    if (th_corner<=0.0) return;
+    double cx=(w-1)*0.5, cy=(h-1)*0.5;
+    double r_corner=std::sqrt(cx*cx+cy*cy);
+    if (r_corner<=0.0) return;
+    for(int y=0;y<h;++y) for(int x=0;x<w;++x){
+        double dx=x-cx, dy=y-cy, r=std::sqrt(dx*dx+dy*dy);
+        double th=th_corner*(r/r_corner);
+        double c=std::cos(th); if(c<0.0) c=0.0; // valid for normal/rectilinear range th<~90 deg
+        double f=c*c*c*c; // cos^4
+        size_t i=(size_t)y*w+x;
+        for(int ch=0;ch<3;++ch) rgb[i][ch]*=f;
+    }
+}
 std::array<double,3> illuminant_eps(const std::string& illuminant, double temp, double mono_nm, double photons, double step) {
     auto gg=spectral::make_grid(step);
     std::vector<double> S = illuminant=="blackbody" ? spectral::spectrum_blackbody(gg,temp)
@@ -601,6 +626,7 @@ int main(int argc, char** argv) {
     double illum_temp=6500, illum_mono=550, photons_per_sec=1e8, spec_step=5.0;
     std::string psf_mode="none"; double f_number=2.8, pixel_pitch_um=1.0, psf_sigma_px=1.0;
     double ca_strength=0.0; // lateral chromatic aberration: fractional radial R/B magnification
+    double vignetting_deg=0.0; // natural cos^4 lens vignetting corner half-field angle [deg], 0=off
     bool diffraction_report=false; // Issue #2: FFT circular-aperture Airy diffraction report
     bool spike_report=false; // Issue #2: polygonal aperture diffraction spikes / Starburst report
     bool glare_report=false; // Issue #9: veiling-glare wide-component + black-target metric report
@@ -640,13 +666,14 @@ int main(int argc, char** argv) {
             else throw std::runtime_error("--psf must be none, diffract or gaussian");
             continue;
         }
-        if (!std::strcmp(argv[i],"--f-number") || !std::strcmp(argv[i],"--pixel-pitch-um") || !std::strcmp(argv[i],"--psf-sigma-px") || !std::strcmp(argv[i],"--ca")) {
+        if (!std::strcmp(argv[i],"--f-number") || !std::strcmp(argv[i],"--pixel-pitch-um") || !std::strcmp(argv[i],"--psf-sigma-px") || !std::strcmp(argv[i],"--ca") || !std::strcmp(argv[i],"--vignetting")) {
             const char* flag=argv[i];
             if (i+1>=argc) throw std::runtime_error("missing optics value");
             double v=std::atof(argv[++i]);
             if (!std::strcmp(flag,"--f-number")) f_number=v;
             else if (!std::strcmp(flag,"--pixel-pitch-um")) pixel_pitch_um=v;
             else if (!std::strcmp(flag,"--ca")) ca_strength=v;
+            else if (!std::strcmp(flag,"--vignetting")) vignetting_deg=v;
             else psf_sigma_px=v;
             continue;
         }
@@ -1095,6 +1122,28 @@ int main(int argc, char** argv) {
         }
         sensor_ok = sensor_ok && mtf_ok;
         std::printf("mtf_ok=%d\n",(int)mtf_ok);
+        // Natural cos^4 vignetting mask (deterministic, no RNG): exact centre unchanged,
+        // corner factor = cos(theta_corner)^4, radial monotonic decrease, 4-corner symmetry.
+        bool vig_ok=true;
+        {
+            const int VW=65,VH=65; const double TH=30.0; const double VPI=std::acos(-1.0);
+            std::vector<std::array<double,3>> im((size_t)VW*VH, {1.0,1.0,1.0});
+            apply_vignetting(im,VW,VH,TH);
+            int cx=VW/2, cy=VH/2;
+            auto P=[&](int y,int x)->double{ return im[(size_t)y*VW+x][0]; };
+            double ctr=P(cy,cx);
+            double cor=P(0,0);
+            double expect=std::pow(std::cos(TH*VPI/180.0),4.0);
+            double prev=2.0; bool mono=true;
+            for(int k=0;k<=cx;++k){ double v=P(cy-k,cx-k); if(v>prev+1e-12) mono=false; prev=v; }
+            double tl=P(0,0), tr=P(0,VW-1), bl=P(VH-1,0), br=P(VH-1,VW-1);
+            double sym=std::max(std::max(std::abs(tl-tr),std::abs(tl-bl)),std::abs(tl-br));
+            vig_ok = std::abs(ctr-1.0)<1e-12 && std::abs(cor-expect)<1e-9 && mono && sym<1e-9;
+            std::printf("vig ctr=%.6g cor=%.6g expect=%.6g mono=%d sym=%.2g vig_ok=%d\n",
+                ctr,cor,expect,(int)mono,sym,(int)vig_ok);
+        }
+        sensor_ok = sensor_ok && vig_ok;
+        std::printf("vig_ok=%d\n",(int)vig_ok);
         return (worst<.001 && periodic<1e-10 && constant<1e-10 && filtered<1e-10 && filtered_ref<1e-5 && sensor_ok)?0:1;
     }
     if (bench) {
@@ -1363,6 +1412,9 @@ int main(int argc, char** argv) {
                 for(size_t i=0;i<Npx;++i) opt[i][0]=plane[i];
             }
         }
+        // Natural lens vignetting (cos^4 field falloff) on the linear optical image, after
+        // CA/PSF and before the row PWM factor m(y) and CFA/sensor; off (0) by default.
+        if (vignetting_deg>0.0) apply_vignetting(opt,width,h,vignetting_deg);
         // Pass 2: apply the row's rolling-shutter/PWM exposure average m(y) to the blurred
         // optics, then CFA sample + per-pixel sensor (PRNU/dark/DSNU, shot+read, quantise). The
         // single apply_charge rng call per pixel stays in raster order; with psf=none blurred Q
