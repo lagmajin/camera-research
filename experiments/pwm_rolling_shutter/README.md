@@ -56,6 +56,10 @@ CSVの各行は行番号、露光開始時刻（µs）、理想矩形波の時�
 | --linear | 線形ドメインパイプライン（要 `--demosaic`）: 黒レベル差し引き→電子換算でデモザイク/WB→再量子化（ペデスタル復元） | なし |
 | --scene-pattern | uniform / blocks（色パッチ6面のテストチャート、要bayer） | uniform |
 | --wb-failure | グレーワールド失敗の定量化と GW/SoG/Gray-Edge 比較（色パッチ混在 vs 全中立対照、中立パッチの色残りと各推定ゲインを標準エラーに） | なし |
+| --psf | 光学PSF（レンズぼけ）: none（既定）/ diffract（回折AiryコアをGaussian近似）/ gaussian（`--psf-sigma-px`） | none |
+| --f-number | diffract時のF値 N（σ≈0.44 λN µm、λはBayerで630/550/470nm） | 2.8 |
+| --pixel-pitch-um | 画素ピッチ [µm]（PSF幅を µm→画素に換算するスケール） | 1.0 |
+| --psf-sigma-px | gaussianモードのPSF標準偏差 [画素] | 1.0 |
 
 理想矩形波の時間積分は完全周期の積分と端の積分を足す。位相を含むため負の時刻にも対応する。残光はPWM入力に対する単一時定数の一次遅れを周期定常状態で解いた簡略モデル。`--tau-us 0` は残光なし。LEDと蛍光体の実測モデルではない。
 
@@ -249,6 +253,30 @@ Bチャンネル平均DNの比は 391.5/143.9 = 2.72 で、eps比（2.725）と�
 ./pwm --raw16 shades.raw --color-model bayer --width 256 --height 256 --demosaic --wb shades
 ./pwm --raw16 ge.raw     --color-model bayer --width 256 --height 256 --demosaic --wb grayedge
 ```
+
+## 光学系（レンズPSF・回折/ボケ）
+
+画像生成は既定ではピンホール的な理想光学で空間のぼけ（PSF）を含まない。`--psf` を付けると、レンズの点像分布関数を線形光の電子像に適用できる。PSF は CFA サンプリング・PRNU/暗電流/DSNU・ショット/読み出しノイズ・量子化の前の、反射率×光源電子の線形ドメインに畳み込む。カーネルは正規化された分離可能な Gaussian（端は edge replicate、水平→垂直の順）で、一様面と内部デルタのフラックスを保存する。
+
+- `--psf diffract`: 回折制限の円形開口。Airy PSF のコアを FWHM で Gaussian 近似し、σ≈0.44 λN [µm]（Airy 強度の FWHM 半径 ≈0.519 λN、Gaussian の FWHM 半径 =1.177σ から）。λ は Bayer で R/G/B=630/550/470nm、mono は 550nm または `--illuminant mono --mono-nm` の波長。`--pixel-pitch-um` で µm→画素に換算、F値は `--f-number`（既定 2.8）。絞る（N を大きくする）ほど、長波長（R）ほど回折ぼけが広い。
+- `--psf gaussian`: 明示的な `--psf-sigma-px` の Gaussian。デフォーカスなどのぼけの簡易 proxy。
+- `--psf none`（既定）: PSF なし。畳み込みは rng を消費しない決定論的処理で、`none` ではピーク電子像 Q と行平均 m(y) の積が PSF 追加前の se と一致し rng 呼び出し順も不変なため、画像出力は構造的にビット同一。128×128・blocks bayer・6500K・seed42 の煙テストでも mean_dn=332.573 が追加前と一致した。
+
+ローリングシャッター/PWM との順序: PWM/リン光の照明は空間一様で、PSF は時間不変・シフト不変なので空間畳み込みと時間積分は可換である。実装は (1) PWM をピークに固定した積分光学像 Q=exposure·eps·R を構築、(2) PSF を CFA 前の各チャンネル面に適用、(3) 行ごとの露光時間窓の平均 m(y) をぼかした Q に掛けてから CFA サンプル→センサ、という順で、強い PWM 縞とローリングシャッターでもこの条件で厳密な順序になる。モーションブラー、空間的に変化する照明や PSF（ビネット・収差・被写界深度による場所依存ボケ）は扱わない。
+
+近似と未実装: 回折は Airy コアの Gaussian 近似で、Airy のリング（サイドローブ）は無視している。収差・デフォーカスの円・ビネット・光学ローパスフィルタ・光源スペクトル×QE で重み付けしたフルスペクトル PSF 積分は未実装で、Bayer の波長は代表中心値である。将来の拡張。
+
+`--test` に決定論的な単体検証を固定（rng なし、`optics_ok=1`）: カーネル総和=1、一様面をぼかしても dev ~4e-14 で不変、中心デルタの総和が 1 を保存し σ=1/3 でピーク 0.159/0.018 と広い σ ほど拡散・低ピーク、回折 σ が λ と N に単調増加し σ=0.44λN と一致する（R 0.776µm > B 0.579µm、N8 1.936µm > N2.8 0.678µm）。
+
+```sh
+./pwm --raw16 diff.raw --color-model bayer --scene-pattern blocks --demosaic \
+      --width 256 --height 256 --seed 42 --psf diffract --f-number 8 --pixel-pitch-um 1.0
+./pwm --raw16 gauss.raw --color-model bayer --scene-pattern blocks --demosaic \
+      --width 256 --height 256 --seed 42 --psf gaussian --psf-sigma-px 1.5
+./pwm --test   # optics_ok=1
+```
+
+Windows/MSVC、128×128・blocks bayer・6500K・seed42 の一実行（ショット/読み出しノイズと量子化あり）: psf=none mean_dn=332.573、diffract N8/pitch1 mean_dn=333.324、gaussian σ2 mean_dn=333.330、いずれも飽和 0%・エラーなし。フラックス保存の厳密な検証はノイズなしの上記 `--test` 単体テストで行い、ノイズの乗る描画 mean は縁混合・ショットノイズ σ 依存・量子化で微変する。
 
 ## 実験記録
 

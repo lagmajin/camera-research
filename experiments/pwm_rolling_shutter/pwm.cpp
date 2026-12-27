@@ -232,6 +232,53 @@ double spread_pct_of(const std::array<double,3>& v) {
     double mean=(v[0]+v[1]+v[2])/3.0;
     return mean>0 ? 100.0*(mx-mn)/mean : 0.0;
 }
+// ---- Optical system: linear-light lens PSF (diffraction / defocus) in the sensor plane ----
+// Representative Bayer-center wavelengths (nm); a panchromatic/mono sensor uses 550 nm or
+// the monochromatic illuminant wavelength. Full spectral PSF integration is not modelled.
+double bayer_lambda_nm(int ch) { static const double L[3]={630.0,550.0,470.0}; return L[ch]; }
+// Gaussian width (um) matched to the Airy diffraction core: the Airy intensity FWHM radius is
+// ~0.519 lambda N and a Gaussian's FWHM radius is 1.177 sigma, so sigma ~= 0.44 lambda N.
+// Diffraction-limited circular aperture; aberrations, defocus and vignetting not included.
+double diffraction_sigma_um(double lambda_nm, double f_number) {
+    return 0.44 * (lambda_nm*1e-3) * f_number; // nm -> um
+}
+std::vector<double> gaussian_kernel_1d(double sigma_px) {
+    int rad=std::max(1,(int)std::ceil(3.0*sigma_px));
+    std::vector<double> k(2*rad+1);
+    double s2=2.0*sigma_px*sigma_px, sum=0.0;
+    for(int i=-rad;i<=rad;++i){ double v=std::exp(-(double)(i*i)/s2); k[i+rad]=v; sum+=v; }
+    for(double& v:k) v/=sum; // normalised: convolution of a uniform field is unchanged
+    return k;
+}
+// Separable edge-replicate convolution of one plane (in place via swap). sigma<=0 is identity.
+void blur_plane(std::vector<double>& a, int w, int h, double sigma_px) {
+    if (sigma_px<=0.0 || a.empty()) return;
+    std::vector<double> k=gaussian_kernel_1d(sigma_px);
+    int rad=(int)k.size()/2;
+    std::vector<double> tmp(a.size()), out(a.size());
+    auto at=[&](const std::vector<double>& src,int x,int y)->double{
+        x=std::min(std::max(x,0),w-1); y=std::min(std::max(y,0),h-1);
+        return src[(size_t)y*w+x];
+    };
+    for(int y=0;y<h;++y) for(int x=0;x<w;++x){
+        double acc=0.0; for(int j=-rad;j<=rad;++j) acc+=k[j+rad]*at(a,x+j,y);
+        tmp[(size_t)y*w+x]=acc;
+    }
+    for(int y=0;y<h;++y) for(int x=0;x<w;++x){
+        double acc=0.0; for(int j=-rad;j<=rad;++j) acc+=k[j+rad]*at(tmp,x,y+j);
+        out[(size_t)y*w+x]=acc;
+    }
+    a.swap(out);
+}
+// Per-channel pre-CFA blur of an RGB optical buffer, each plane with its own sigma (pixels).
+void blur_rgb_optical(std::vector<std::array<double,3>>& rgb, int w, int h, const double sigma_px[3]) {
+    for(int c=0;c<3;++c){
+        std::vector<double> plane(rgb.size());
+        for(size_t i=0;i<rgb.size();++i) plane[i]=rgb[i][c];
+        blur_plane(plane,w,h,sigma_px[c]);
+        for(size_t i=0;i<rgb.size();++i) rgb[i][c]=plane[i];
+    }
+}
 std::array<double,3> illuminant_eps(const std::string& illuminant, double temp, double mono_nm, double photons, double step) {
     auto gg=spectral::make_grid(step);
     std::vector<double> S = illuminant=="blackbody" ? spectral::spectrum_blackbody(gg,temp)
@@ -350,6 +397,7 @@ int main(int argc, char** argv) {
     std::string illuminant="blackbody", wb_mode="none", scene_pattern="uniform";
     double wb_r=1, wb_g=1, wb_b=1;
     double illum_temp=6500, illum_mono=550, photons_per_sec=1e8, spec_step=5.0;
+    std::string psf_mode="none"; double f_number=2.8, pixel_pitch_um=1.0, psf_sigma_px=1.0;
     for (int i=1;i<argc;++i) {
         if (!std::strcmp(argv[i],"--test")) {test=true;continue;}
         if (!std::strcmp(argv[i],"--bench")) {bench=true;continue;}
@@ -372,6 +420,22 @@ int main(int argc, char** argv) {
             const char* val=argv[++i];
             if (!std::strcmp(val,"auto")||!std::strcmp(val,"manual")||!std::strcmp(val,"none")||!std::strcmp(val,"shades")||!std::strcmp(val,"grayedge")) wb_mode=val;
             else throw std::runtime_error("--wb must be auto, manual, none, shades or grayedge");
+            continue;
+        }
+        if (!std::strcmp(argv[i],"--psf")) {
+            if (i+1>=argc) throw std::runtime_error("missing --psf value");
+            const char* val=argv[++i];
+            if (!std::strcmp(val,"none")||!std::strcmp(val,"diffract")||!std::strcmp(val,"gaussian")) psf_mode=val;
+            else throw std::runtime_error("--psf must be none, diffract or gaussian");
+            continue;
+        }
+        if (!std::strcmp(argv[i],"--f-number") || !std::strcmp(argv[i],"--pixel-pitch-um") || !std::strcmp(argv[i],"--psf-sigma-px")) {
+            const char* flag=argv[i];
+            if (i+1>=argc) throw std::runtime_error("missing optics value");
+            double v=std::atof(argv[++i]);
+            if (!std::strcmp(flag,"--f-number")) f_number=v;
+            else if (!std::strcmp(flag,"--pixel-pitch-um")) pixel_pitch_um=v;
+            else psf_sigma_px=v;
             continue;
         }
         if (!std::strcmp(argv[i],"--quant-sweep")) {quant_sweep=true;continue;}
@@ -687,6 +751,32 @@ int main(int argc, char** argv) {
         }
         sensor_ok = sensor_ok && est_ok;
         std::printf("estimator_ok=%d\n",(int)est_ok);
+        // Optical PSF unit checks (deterministic, no RNG): kernel normalisation, flux
+        // conservation on uniform and interior-delta fields, and diffraction width scaling.
+        bool optics_ok=true;
+        {
+            std::vector<double> k=gaussian_kernel_1d(2.0);
+            double ksum=0.0; for(double v:k) ksum+=v;
+            optics_ok = optics_ok && std::abs(ksum-1.0)<1e-12;
+            const int OW=48, OH=48; const size_t ON=(size_t)OW*OH;
+            std::vector<double> uni(ON,100.0);
+            blur_plane(uni,OW,OH,2.0);
+            double udev=0.0; for(double v:uni) udev=std::max(udev,std::abs(v-100.0));
+            optics_ok = optics_ok && udev<1e-8;
+            auto delta_blur=[&](double sig){ std::vector<double> d(ON,0.0); d[(size_t)(OH/2)*OW+OW/2]=1.0; blur_plane(d,OW,OH,sig); return d; };
+            auto vpeak=[](const std::vector<double>& d){ double p=0.0; for(double v:d) p=std::max(p,v); return p; };
+            auto vsum=[](const std::vector<double>& d){ double s=0.0; for(double v:d) s+=v; return s; };
+            std::vector<double> d1=delta_blur(1.0), d3=delta_blur(3.0);
+            double f1=vsum(d1), f3=vsum(d3), p1=vpeak(d1), p3=vpeak(d3);
+            optics_ok = optics_ok && std::abs(f1-1.0)<1e-9 && std::abs(f3-1.0)<1e-9 && p3<p1;
+            double sR=diffraction_sigma_um(630,2.8), sB=diffraction_sigma_um(470,2.8);
+            double sN2=diffraction_sigma_um(550,2.8), sN8=diffraction_sigma_um(550,8.0);
+            optics_ok = optics_ok && sR>sB && sN8>sN2 && std::abs(sR-0.44*0.630*2.8)<1e-9;
+            std::printf("optics kernel_sum=%.9g uniform_dev=%.3g delta_flux=%.9g,%.9g delta_peak=%.4g,%.4g diff_sigma_um R=%.4g B=%.4g N2.8=%.4g N8=%.4g\n",
+                ksum,udev,f1,f3,p1,p3,sR,sB,sN2,sN8);
+        }
+        sensor_ok = sensor_ok && optics_ok;
+        std::printf("optics_ok=%d\n",(int)optics_ok);
         return (worst<.001 && periodic<1e-10 && constant<1e-10 && filtered<1e-10 && filtered_ref<1e-5 && sensor_ok)?0:1;
     }
     if (bench) {
@@ -814,22 +904,64 @@ int main(int argc, char** argv) {
         if (prnu>0 || dsnu_e>0) fp=make_pattern(width*h,prnu,dsnu_e,rng);
         std::array<double,3> eps_c{0,0,0};
         if (bayer) eps_c=illuminant_eps(illuminant,illum_temp,illum_mono,photons_per_sec,spec_step);
-        std::vector<uint16_t> img((size_t)width*h);
+        const size_t Npx=(size_t)width*h;
+        std::vector<uint16_t> img(Npx);
+        // Pass 1: peak integrated optical photo-electron image Q in linear light (PWM held at
+        // peak, temporal average m=1). The shift-invariant lens PSF acts on this spatial
+        // radiance before the CFA/sensor; the rolling-shutter/PWM row factor m(y) is applied
+        // after blur in pass 2. This ordering is exact because the PWM/phosphor illumination is
+        // spatially uniform, so temporal integration commutes with the spatial optics. Bayer
+        // keeps a full pre-CFA RGB buffer; mono uses plane 0. Dark/PRNU/DSNU/noise stay pass 2.
+        std::vector<std::array<double,3>> opt(Npx, std::array<double,3>{0.0,0.0,0.0});
+        double dk_e=sensor.dark_electrons(exposure);
+        for(int y=0;y<h;++y) {
+            for(int x=0;x<width;++x) {
+                size_t idx=(size_t)y*width+x;
+                if (!bayer) { opt[idx][0]=sensor.electrons(1.0,exposure,scene); continue; }
+                int pi=patch_index(x,y,width,h);
+                for(int c=0;c<3;++c) {
+                    double refl = (scene_pattern=="blocks") ? kPatchRefl[pi][c] : 1.0;
+                    opt[idx][c]=scene*exposure*eps_c[c]*refl;
+                }
+            }
+        }
+        // Optical low-pass in the linear electron domain, pre-CFA. diffract = Airy-core
+        // Gaussian from f-number/wavelength/pitch; gaussian = explicit sigma. none = identity.
+        if (psf_mode!="none") {
+            if (bayer) {
+                double sig_px[3];
+                for(int c=0;c<3;++c)
+                    sig_px[c] = (psf_mode=="gaussian") ? psf_sigma_px
+                        : diffraction_sigma_um(bayer_lambda_nm(c),f_number)/pixel_pitch_um;
+                blur_rgb_optical(opt,width,h,sig_px);
+            } else {
+                double lam = (illuminant=="mono") ? illum_mono : 550.0;
+                double sig_px = (psf_mode=="gaussian") ? psf_sigma_px
+                        : diffraction_sigma_um(lam,f_number)/pixel_pitch_um;
+                std::vector<double> plane(Npx);
+                for(size_t i=0;i<Npx;++i) plane[i]=opt[i][0];
+                blur_plane(plane,width,h,sig_px);
+                for(size_t i=0;i<Npx;++i) opt[i][0]=plane[i];
+            }
+        }
+        // Pass 2: apply the row's rolling-shutter/PWM exposure average m(y) to the blurred
+        // optics, then CFA sample + per-pixel sensor (PRNU/dark/DSNU, shot+read, quantise). The
+        // single apply_charge rng call per pixel stays in raster order; with psf=none blurred Q
+        // is Q and m(y)*Q equals the original fused se, so output is bit-identical.
         uint16_t max_dn=(uint16_t)((1u<<bits)-1u); long long sat=0; double dn_sum=0;
         double ch_sum[3]={0,0,0}; long long ch_cnt[3]={0,0,0}; long long ch_sat[3]={0,0,0};
         for(int y=0;y<h;++y) {
             double t=frame+y*row;
             double m = tau>0 ? p.filtered_mean(t,exposure,tau) : p.mean(t,exposure);
-            double sig_e=sensor.electrons(m,exposure,scene), dk_e=sensor.dark_electrons(exposure);
             for(int x=0;x<width;++x) {
                 size_t idx=(size_t)y*width+x;
+                int ch = bayer ? bayer_channel(x,y) : 1;
+                double q = bayer ? opt[idx][ch] : opt[idx][0];
+                double se = m*q;
                 double g = fp.gain.empty() ? 1.0 : fp.gain[idx];
                 double d = fp.gain.empty() ? 0.0 : fp.dsnu_e[idx];
-                double se = sig_e;
-                int ch=1;
-                if (bayer) { ch=bayer_channel(x,y); se = m*scene*exposure*eps_c[ch]; if (scene_pattern=="blocks") se*=kPatchRefl[patch_index(x,y,width,h)][ch]; }
                 uint16_t dn = sensor.apply_charge(se,dk_e,g,d,rng);
-                img[(size_t)y*width+x]=dn; dn_sum+=dn; if(dn==max_dn) ++sat;
+                img[idx]=dn; dn_sum+=dn; if(dn==max_dn) ++sat;
                 if (bayer) { ch_sum[ch]+=dn; ++ch_cnt[ch]; if(dn==max_dn) ++ch_sat[ch]; }
             }
         }
