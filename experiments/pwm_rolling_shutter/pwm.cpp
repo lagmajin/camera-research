@@ -279,6 +279,43 @@ void blur_rgb_optical(std::vector<std::array<double,3>>& rgb, int w, int h, cons
         for(size_t i=0;i<rgb.size();++i) rgb[i][c]=plane[i];
     }
 }
+// Lateral chromatic aberration: wavelength-dependent radial magnification about the image
+// centre. First-order research proxy with R magnified by (1+ca) and B by (1-ca) relative to
+// G=1, giving opposite R/B fringes off-axis; real lens signs and ratios are prescription
+// dependent. Bilinear edge-replicate resampling is a linear spatial operator, so like the PSF
+// it commutes with the spatially-uniform temporal PWM integration. ca=0 is identity.
+void warp_radial_scale_plane(const std::vector<double>& src, std::vector<double>& dst,
+                             int w, int h, double s) {
+    dst.assign(src.size(), 0.0);
+    double cx=(w-1)*0.5, cy=(h-1)*0.5;
+    auto sample=[&](double fx,double fy)->double{
+        int x0=(int)std::floor(fx), y0=(int)std::floor(fy);
+        double tx=fx-x0, ty=fy-y0;
+        auto cl=[&](int v,int m){ return std::min(std::max(v,0),m-1); };
+        int xa=cl(x0,w), xb=cl(x0+1,w), ya=cl(y0,h), yb=cl(y0+1,h);
+        double v00=src[(size_t)ya*w+xa], v10=src[(size_t)ya*w+xb];
+        double v01=src[(size_t)yb*w+xa], v11=src[(size_t)yb*w+xb];
+        return (v00*(1.0-tx)+v10*tx)*(1.0-ty) + (v01*(1.0-tx)+v11*tx)*ty;
+    };
+    for(int y=0;y<h;++y) for(int x=0;x<w;++x){
+        double dx=(double)x-cx, dy=(double)y-cy;
+        // Sensor coordinate r' = s*r, so render output r' by sampling the ideal image at r=r'/s.
+        double sx=cx+dx/s, sy=cy+dy/s;
+        dst[(size_t)y*w+x]=sample(sx,sy);
+    }
+}
+void apply_chromatic_aberration(std::vector<std::array<double,3>>& rgb, int w, int h, double ca) {
+    if (ca==0.0) return;
+    double s[3]={1.0+ca, 1.0, 1.0-ca}; // R,G,B radial magnification (symmetric first-order proxy)
+    std::vector<std::array<double,3>> out(rgb.size());
+    for(int c=0;c<3;++c){
+        std::vector<double> src(rgb.size()), dst;
+        for(size_t i=0;i<rgb.size();++i) src[i]=rgb[i][c];
+        warp_radial_scale_plane(src,dst,w,h,s[c]);
+        for(size_t i=0;i<rgb.size();++i) out[i][c]=dst[i];
+    }
+    rgb.swap(out);
+}
 std::array<double,3> illuminant_eps(const std::string& illuminant, double temp, double mono_nm, double photons, double step) {
     auto gg=spectral::make_grid(step);
     std::vector<double> S = illuminant=="blackbody" ? spectral::spectrum_blackbody(gg,temp)
@@ -398,6 +435,7 @@ int main(int argc, char** argv) {
     double wb_r=1, wb_g=1, wb_b=1;
     double illum_temp=6500, illum_mono=550, photons_per_sec=1e8, spec_step=5.0;
     std::string psf_mode="none"; double f_number=2.8, pixel_pitch_um=1.0, psf_sigma_px=1.0;
+    double ca_strength=0.0; // lateral chromatic aberration: fractional radial R/B magnification
     for (int i=1;i<argc;++i) {
         if (!std::strcmp(argv[i],"--test")) {test=true;continue;}
         if (!std::strcmp(argv[i],"--bench")) {bench=true;continue;}
@@ -429,12 +467,13 @@ int main(int argc, char** argv) {
             else throw std::runtime_error("--psf must be none, diffract or gaussian");
             continue;
         }
-        if (!std::strcmp(argv[i],"--f-number") || !std::strcmp(argv[i],"--pixel-pitch-um") || !std::strcmp(argv[i],"--psf-sigma-px")) {
+        if (!std::strcmp(argv[i],"--f-number") || !std::strcmp(argv[i],"--pixel-pitch-um") || !std::strcmp(argv[i],"--psf-sigma-px") || !std::strcmp(argv[i],"--ca")) {
             const char* flag=argv[i];
             if (i+1>=argc) throw std::runtime_error("missing optics value");
             double v=std::atof(argv[++i]);
             if (!std::strcmp(flag,"--f-number")) f_number=v;
             else if (!std::strcmp(flag,"--pixel-pitch-um")) pixel_pitch_um=v;
+            else if (!std::strcmp(flag,"--ca")) ca_strength=v;
             else psf_sigma_px=v;
             continue;
         }
@@ -777,6 +816,36 @@ int main(int argc, char** argv) {
         }
         sensor_ok = sensor_ok && optics_ok;
         std::printf("optics_ok=%d\n",(int)optics_ok);
+        // Lateral CA warp checks (deterministic): an off-axis delta at radius r=10 moves to
+        // r'=s*r under radial magnification (outward for s=1.1, inward for s=0.9), an on-axis
+        // delta is fixed, and s=1 is identity. Bilinear blob centroid is the measured position.
+        bool ca_ok=true;
+        {
+            const int CW=49, CH=49; const size_t CN=(size_t)CW*CH; const double CC=(CW-1)*0.5;
+            auto centroid=[&](const std::vector<double>& d){
+                double sx=0,sy=0,ss=0;
+                for(int y=0;y<CH;++y) for(int x=0;x<CW;++x){ double v=d[(size_t)y*CW+x]; sx+=v*x; sy+=v*y; ss+=v; }
+                return std::array<double,3>{ss>0?sx/ss:CC, ss>0?sy/ss:CC, ss};
+            };
+            auto warp_delta=[&](int dx,int dy,double s){
+                std::vector<double> src(CN,0.0), dst;
+                src[(size_t)((int)CC+dy)*CW+((int)CC+dx)]=1.0;
+                warp_radial_scale_plane(src,dst,CW,CH,s);
+                return dst;
+            };
+            auto c11=centroid(warp_delta(10,0,1.1));
+            auto c09=centroid(warp_delta(10,0,0.9));
+            auto cid=centroid(warp_delta(10,0,1.0));
+            auto cc =centroid(warp_delta(0,0,1.1));
+            ca_ok = ca_ok && std::abs(c11[0]-(CC+11))<0.6 && std::abs(c11[1]-CC)<0.6;
+            ca_ok = ca_ok && std::abs(c09[0]-(CC+9))<0.6  && std::abs(c09[1]-CC)<0.6;
+            ca_ok = ca_ok && std::abs(cid[0]-(CC+10))<0.6 && std::abs(cid[1]-CC)<0.6;
+            ca_ok = ca_ok && std::abs(cc[0]-CC)<0.6 && std::abs(cc[1]-CC)<0.6;
+            std::printf("ca centroid r10: s1.1=(%.3f,%.3f) s0.9=(%.3f,%.3f) id=(%.3f,%.3f) onaxis=(%.3f,%.3f) expect_x %.1f/%.1f/%.1f/%.1f\n",
+                c11[0],c11[1],c09[0],c09[1],cid[0],cid[1],cc[0],cc[1], CC+11,CC+9,CC+10,CC);
+        }
+        sensor_ok = sensor_ok && ca_ok;
+        std::printf("ca_ok=%d\n",(int)ca_ok);
         return (worst<.001 && periodic<1e-10 && constant<1e-10 && filtered<1e-10 && filtered_ref<1e-5 && sensor_ok)?0:1;
     }
     if (bench) {
@@ -925,6 +994,10 @@ int main(int argc, char** argv) {
                 }
             }
         }
+        // Lateral chromatic aberration: per-channel radial magnification of the pre-CFA optical
+        // image (linear resampling, so like the PSF it commutes with uniform temporal integration).
+        // Applied before the PSF; both are shift/linear lens transfers on the same optical buffer.
+        if (bayer && ca_strength!=0.0) apply_chromatic_aberration(opt,width,h,ca_strength);
         // Optical low-pass in the linear electron domain, pre-CFA. diffract = Airy-core
         // Gaussian from f-number/wavelength/pitch; gaussian = explicit sigma. none = identity.
         if (psf_mode!="none") {
