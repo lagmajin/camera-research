@@ -524,6 +524,37 @@ build\pwm\Release\camera_pwm.exe --otf-report  # FFT OTF vs 解析 MTF 表
 
 Sources: [Optical transfer function — Wikipedia](https://en.wikipedia.org/wiki/Optical_transfer_function)、[Airy disk / diffraction-limited MTF — Wikipedia](https://en.wikipedia.org/wiki/Airy_disk)、本 README の既存 MTF/回折節（telescope-optics ほか）。
 
+### 被写界深度・円形錯乱（CoC）と defocus disk（OPTICS_RESEARCH の Bokeh/DoF 群）
+
+薄レンズの幾何光学で被写界深度と錯乱円を解析するコアを追加した（`coc_image_mm`/`dof_limits`/`defocus_disk_blur`、`--dof-report`、`--test` の `dof_ok`、既定オフ・既存出力/RNG 不変）。OPTICS_RESEARCH.md の Bokeh/被写界深度 クラスタに対応する研究マップ由来の追加で、番号付き Issue への Refs はない。
+
+- **像側 CoC 直径**（mm）: 焦点距離 `f`、F 値 `N`、焦点距離 `s`、物体距離 `u`（いずれも mm、`s,u>f`）。入射瞳 `A=f/N`、像点距離 `v=f·u/(u−f)`、センサ位置 `v_s=f·s/(s−f)` として、`c = A·|v_s−v_u|/v_u`（相似三角形）。合焦 `u=s` で 0。
+- **過焦点距離と被写界深度**: `H=f²/(Nc)+f`、許容錯乱円 `c`、近点 `DN=s(H−f)/(H+s−2f)`、遠点 `DF=s(H−f)/(H−s)`（`s≥H` で ∞）、DoF=`DF−DN`。F 値を絞る（N 大）と H が小さくなり DoF は広がる。
+
+`--dof-report` の実測（f=50mm, f/2.8, c=0.03mm）:
+
+| 焦点 s | H | 近点 DN | 遠点 DF | DoF |
+|---:|---:|---:|---:|---:|
+| 2.0m | 29.8m | 1.88m | 2.14m | 0.26m |
+| 5.0m | 29.8m | 4.29m | 6.00m | 1.71m |
+| 10m | 29.8m | 7.49m | 15.0m | 7.53m |
+
+CoC（焦点 5m）: 物体 2m=0.271mm、3m=0.120mm、5m=0、10m=0.090mm、20m=0.135mm（近距離側の defocus が非対称に大きい）。
+
+`--test` の `dof_ok` は決定論的（RNG なし）に検査: 合焦 CoC=0・遠方 20m で 0.1353mm、`DN<s<DF`、DoF が f/16（98.2m）> f/2.8（1.71m）、24mm f/2.8 で焦点を過焦点距離 H≈6.88m に合わせると遠点 ∞・近点 ≈H/2、一様円形（pillbox）defocus カーネルが定数画像を不変（dev=0）・デルタの総和 1.0000・半径 0 で恒等。
+
+限界: 深度バッファがないため**画像への bokeh レンダリングは未接続**で、解析表とカーネル単体検証のみ。幾何 CoC は大 defocus 側の近似で、回折/Airy・Zernike 波面 PSF（`--wavefront-report`）とは「CoC 直径 ≈ 2.44λN」のクロスオーバーで接続される。実際の被写界深度付き bokeh 画像には画素ごとの深度とレンズ瞳形状・球面収差によるボケ味が必要で、Issue #1/#7 のレンズ/光線データと深度取得に依存する。
+
+再現:
+
+```sh
+cmake --build build/pwm --config Release
+build\pwm\Release\camera_pwm.exe --test         # dof_ok=1 を含む全 *_ok=1、終了コード 0
+build\pwm\Release\camera_pwm.exe --dof-report  # DoF/CoC 表と過焦点距離注記
+```
+
+標準的な薄レンズ・被写界深度・錯乱円・過焦点距離の公式については [Circle of confusion](https://en.wikipedia.org/wiki/Circle_of_confusion)、[Depth of field](https://en.wikipedia.org/wiki/Depth_of_field)、[Hyperfocal distance](https://en.wikipedia.org/wiki/Hyperfocal_distance) を参照（内部の決定論テストで恒等・順序・光束を検証）。
+
 ## 実験記録
 
 Linux、GCC 14.2、`-O3` の一実行。`./pwm --test` の乱数シードは42。

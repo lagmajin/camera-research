@@ -808,6 +808,62 @@ static void print_otf_report() {
     for(int k=0;k<4;++k) std::printf("%.4f,%.5f,%.5f\n", R.nu[k],R.fftv[k],R.anv[k]);
     std::fprintf(stderr,"otf_report note: incoherent OTF is the normalized pupil autocorrelation; analytic MTF(nu)=(2/pi)(acos nu - nu sqrt(1-nu^2)), nu=f/f_c, zero past cutoff. Discrete 256/16 FFT/pixelated pupil; passband err<0.05 and beyond-cutoff leak<0.05. Refs #2; FFT-PSF image-path integration and wavefront OTF remain.\n");
 }
+// ---- Geometric depth of field / circle of confusion + defocus disk (OPTICS_RESEARCH bokeh) ----
+// Thin-lens image-side CoC diameter (mm) for an object at u when focused at s. A=f/N is the
+// entrance pupil; the focused cone converges at v_u while the sensor sits at v_s, so similar
+// triangles give c=A*|v_s-v_u|/v_u. Distances in mm; requires s,u>f (else 0: not a photo regime).
+static double coc_image_mm(double f_mm,double N,double s_mm,double u_mm){
+    if(!(f_mm>0.0)||!(N>0.0)||!(s_mm>f_mm)||!(u_mm>f_mm)) return 0.0;
+    double vs=f_mm*s_mm/(s_mm-f_mm);
+    double vu=f_mm*u_mm/(u_mm-f_mm);
+    return (f_mm/N)*std::abs(vs-vu)/vu;
+}
+struct DofLimits { double H=0,DN=0,DF=0,dof=0; bool far_inf=false; };
+// H=f^2/(N c)+f hyperfocal; near/far acceptable-sharp distances for focus s (standard DoF).
+static DofLimits dof_limits(double f_mm,double N,double c_mm,double s_mm){
+    DofLimits L; const double INF=1e300;
+    L.H=f_mm*f_mm/(N*c_mm)+f_mm;
+    double dn=L.H+s_mm-2.0*f_mm;
+    L.DN = dn>0.0 ? s_mm*(L.H-f_mm)/dn : 0.0;
+    if(s_mm>=L.H){ L.far_inf=true; L.DF=INF; }
+    else { double d=L.H-s_mm; L.DF = d>0.0 ? s_mm*(L.H-f_mm)/d : INF; }
+    L.dof = L.far_inf ? INF : (L.DF-L.DN);
+    return L;
+}
+// Uniform circular (pillbox) geometric defocus kernel with edge replicate; radius_px<=0 identity.
+static void defocus_disk_blur(std::vector<double>& plane,int w,int h,double radius_px){
+    if(radius_px<=0.0 || plane.size()!=(size_t)w*h) return;
+    int R=(int)std::ceil(radius_px);
+    std::vector<double> out(plane.size(),0.0);
+    auto cl=[&](int v,int m){ return std::min(std::max(v,0),m-1); };
+    for(int y=0;y<h;++y) for(int x=0;x<w;++x){
+        double acc=0.0; long long cnt=0;
+        for(int dy=-R;dy<=R;++dy) for(int dx=-R;dx<=R;++dx){
+            if((double)dx*dx+(double)dy*dy > radius_px*radius_px+1e-9) continue;
+            int sy=cl(y+dy,h), sx=cl(x+dx,w);
+            acc+=plane[(size_t)sy*w+sx]; ++cnt;
+        }
+        out[(size_t)y*w+x]= cnt? acc/(double)cnt : plane[(size_t)y*w+x];
+    }
+    plane.swap(out);
+}
+static void print_dof_report(){
+    const double f=50.0,N=2.8,c=0.03;
+    std::puts("dof report (geometric thin-lens, OPTICS_RESEARCH bokeh/DoF cluster; no depth buffer -> analytic only, no image bokeh render)");
+    std::printf("lens f=%.0fmm N=f/%.1f acceptable_coc=%.3gmm\n",f,N,c);
+    std::puts("focus_s_mm,hyperfocal_H_mm,near_DN_mm,far_DF_mm,dof_mm");
+    for(double s : {2000.0,5000.0,10000.0}){
+        DofLimits L=dof_limits(f,N,c,s);
+        if(L.far_inf) std::printf("%.0f,%.0f,%.0f,inf,inf\n",s,L.H,L.DN);
+        else std::printf("%.0f,%.0f,%.0f,%.0f,%.0f\n",s,L.H,L.DN,L.DF,L.dof);
+    }
+    std::puts("object_u_mm,coc_image_mm_focus_s=5000mm");
+    for(double u : {2000.0,3000.0,5000.0,10000.0,20000.0})
+        std::printf("%.0f,%.5f\n",u,coc_image_mm(f,N,5000.0,u));
+    DofLimits hyp=dof_limits(24.0,2.8,c,10000.0);
+    std::fprintf(stderr,"dof_report note: hyperfocal branch 24mm f/2.8 focus 10m: H=%.0fmm DN=%.0fmm far_inf=%d (s>=H; at s=H exactly DN=H/2, asserted in --test). Geometric CoC is the large-defocus counterpart to the Airy/wave PSF; crossover when CoC diameter ~ 2.44 lambda N. Disk-kernel constant/flux/identity tests run under --test (dof_ok). Research-map addition (OPTICS_RESEARCH.md), no numbered issue; image-space bokeh needs a per-pixel depth buffer (future).\n",
+        hyp.H,hyp.DN,(int)hyp.far_inf);
+}
 // ---- Polygonal aperture diffraction spikes (Issue #2 continued; Starburst/Spikes) ----
 // Regular N-gon complex pupil, circumradius R samples, amplitude 1 inside / 0 outside.
 // Edge normals at alpha_i = rotation + i*2pi/N, apothem a=R cos(pi/N); a ray at angle th
@@ -1073,6 +1129,7 @@ int main(int argc, char** argv) {
     bool psf_compress_report=false; // Issue #3: synthetic low-rank PSF/SVD compression research report
     bool wavefront_report=false; // Issue #2: Zernike wavefront aberration PSF / Strehl report
     bool otf_report=false; // Issue #2: numerical FFT OTF vs analytic diffraction MTF report
+    bool dof_report=false; // Geometric DoF/CoC + defocus disk research report (OPTICS_RESEARCH)
     for (int i=1;i<argc;++i) {
         if (!std::strcmp(argv[i],"--test")) {test=true;continue;}
         if (!std::strcmp(argv[i],"--diffraction-report")) {diffraction_report=true;continue;}
@@ -1082,6 +1139,7 @@ int main(int argc, char** argv) {
         if (!std::strcmp(argv[i],"--psf-compress-report")) {psf_compress_report=true;continue;}
         if (!std::strcmp(argv[i],"--wavefront-report")) {wavefront_report=true;continue;}
         if (!std::strcmp(argv[i],"--otf-report")) {otf_report=true;continue;}
+        if (!std::strcmp(argv[i],"--dof-report")) {dof_report=true;continue;}
         if (!std::strcmp(argv[i],"--bench")) {bench=true;continue;}
         if (!std::strcmp(argv[i],"--ptc")) {ptc=true;continue;}
         if (!std::strcmp(argv[i],"--dark-sweep")) {dark_sweep=true;continue;}
@@ -1696,6 +1754,35 @@ int main(int argc, char** argv) {
             ot.fftv[1],ot.anv[1],ot.max_err,ot.beyond,ot.mtf_dc,(int)ot.ok);
         sensor_ok = sensor_ok && ot.ok;
         std::printf("otf_ok=%d\n",(int)ot.ok);
+        // Geometric DoF/CoC + defocus disk (OPTICS_RESEARCH bokeh): exact thin-lens limits,
+        // f-number DoF ordering, hyperfocal branch, and disk constant/flux/identity. No RNG.
+        bool dof_ok=true; double coc_focus=0,coc_far=0,dof28=0,dof16=0,dn=0,df=0,H50=0;
+        {
+            const double f=50.0,N=2.8,c=0.03,s=5000.0;
+            coc_focus=coc_image_mm(f,N,s,s);
+            coc_far=coc_image_mm(f,N,s,20000.0);
+            DofLimits L=dof_limits(f,N,c,s); H50=L.H; dn=L.DN; df=L.DF; dof28=L.dof;
+            DofLimits L16=dof_limits(f,16.0,c,s); dof16=L16.dof;
+            DofLimits h0=dof_limits(24.0,2.8,c,10000.0); double H24=h0.H;
+            DofLimits heq=dof_limits(24.0,2.8,c,H24); // focus exactly at hyperfocal -> far inf, DN=H/2
+            bool hyp_ok = heq.far_inf && std::abs(heq.DN-0.5*H24)/(0.5*H24)<0.02;
+            const int W=32,HH=32;
+            std::vector<double> con((size_t)W*HH,0.4);
+            defocus_disk_blur(con,W,HH,2.0);
+            double cdev=0.0; for(double v:con) cdev=std::max(cdev,std::abs(v-0.4));
+            std::vector<double> dl((size_t)W*HH,0.0); dl[(size_t)16*W+16]=1.0;
+            defocus_disk_blur(dl,W,HH,2.0);
+            double dsum=0.0,dmax=0.0; for(double v:dl){dsum+=v; dmax=std::max(dmax,v);}
+            std::vector<double> id((size_t)W*HH,0.0); id[(size_t)5*W+5]=0.7;
+            std::vector<double> id0=id; defocus_disk_blur(id,W,HH,0.0);
+            double iddev=0.0; for(size_t i=0;i<id.size();++i) iddev=std::max(iddev,std::abs(id[i]-id0[i]));
+            dof_ok = coc_focus==0.0 && coc_far>0.0 && dn<s && df>s && dof16>dof28
+                && hyp_ok && cdev<1e-12 && std::abs(dsum-1.0)<1e-9 && dmax<1.0 && iddev==0.0;
+            std::printf("dof coc0=%.2g coc_far=%.4gmm H=%.0f DN=%.0f DF=%.0f dof28=%.0f dof16=%.0f cdev=%.1e dsum=%.4f hyp=%d dof_ok=%d\n",
+                coc_focus,coc_far,H50,dn,df,dof28,dof16,cdev,dsum,(int)hyp_ok,(int)dof_ok);
+        }
+        sensor_ok = sensor_ok && dof_ok;
+        std::printf("dof_ok=%d\n",(int)dof_ok);
         return (worst<.001 && periodic<1e-10 && constant<1e-10 && filtered<1e-10 && filtered_ref<1e-5 && sensor_ok)?0:1;
     }
     if (bench) {
@@ -1861,6 +1948,11 @@ int main(int argc, char** argv) {
     if (otf_report) {
         // Issue #2 numerical FFT OTF vs analytic diffraction MTF cross-check.
         print_otf_report();
+        return 0;
+    }
+    if (dof_report) {
+        // Geometric DoF/CoC + defocus disk research report (OPTICS_RESEARCH bokeh cluster).
+        print_dof_report();
         return 0;
     }
     if (banding) {
