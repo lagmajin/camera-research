@@ -499,6 +499,31 @@ build\pwm\Release\camera_pwm.exe --wavefront-report    # Strehl/Marechal/Parseva
 
 Sources: [Strehl ratio — Wikipedia](https://en.wikipedia.org/wiki/Strehl_ratio)（Marechal/Ruze `S≈e^{−σ²}`、S>0.8 基準、Mahajan JOSA 1983 [DOI 10.1364/JOSA.73.000860](https://doi.org/10.1364/JOSA.73.000860)、Maréchal 1947）、[Zernike polynomials — Wikipedia](https://en.wikipedia.org/wiki/Zernike_polynomials) / [Zernike Polynomials — U. Arizona (Noll, RMS=1)](https://webs.optics.arizona.edu/gsmith/Zernike.html) / [janssen Zernike guide（球面収差形）](https://janssen.readthedocs.io/en/latest/guides/zernike.html)。
 
+### 数値 FFT OTF と解析回折 MTF の突合（Issue #2）
+
+FFT 瞳 PSF の強度を再び FFT すると、Wiener–Khinchin 則により瞳の自己相関＝インコヒーレント OTF になる。この数値 OTF を円形開口の解析回折 MTF `MTF(ν)=(2/π)(acos ν − ν√(1−ν²))`（ν=f/f_c、ν≥1 で 0）と突合するコアを追加した（`run_otf_crosscheck`、`--otf-report`、`--test` の `otf_ok`、既定オフ・既存出力/RNG 不変）。瞳半径 a=16・256 FFT では OTF 通過域は自己相関の支持半径 2a=32 bin。
+
+実測（`--otf-report` / `--test`）:
+
+| ν | FFT MTF | 解析 MTF |
+|---:|---:|---:|
+| 0.1875 | 0.76034 | 0.76267 |
+| 0.4062 | 0.49871 | 0.49735 |
+| 0.5938 | 0.29191 | 0.29114 |
+| 0.8125 | 0.09618 | 0.09467 |
+
+通過域 max 誤差 **0.0042**、カットオフ（2a）外リーク **5.4e-16**（自己相関が支持半径外で 0）、DC 規格化 **1.0000**、`otf_ok=1`。離散 FFT・画素化瞳による誤差を閾値 0.05 で検査する。波面収差を持つ OTF、FFT PSF の画像パイプライン統合、多角形/広帯域 MTF は引き続き Issue #2 の残課題。Issue #2 は開いたまま `Refs #2`（クローズ/コメント投稿なし）。
+
+再現:
+
+```sh
+cmake --build build/pwm --config Release
+build\pwm\Release\camera_pwm.exe --test         # otf_ok=1 を含む全 *_ok=1、終了コード 0
+build\pwm\Release\camera_pwm.exe --otf-report  # FFT OTF vs 解析 MTF 表
+```
+
+Sources: [Optical transfer function — Wikipedia](https://en.wikipedia.org/wiki/Optical_transfer_function)、[Airy disk / diffraction-limited MTF — Wikipedia](https://en.wikipedia.org/wiki/Airy_disk)、本 README の既存 MTF/回折節（telescope-optics ほか）。
+
 ## 実験記録
 
 Linux、GCC 14.2、`-O3` の一実行。`./pwm --test` の乱数シードは42。

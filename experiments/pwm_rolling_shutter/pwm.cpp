@@ -727,6 +727,87 @@ static void print_wavefront_report() {
     }
     std::fprintf(stderr,"wavefront_report note: Strehl=|<exp(i phi)>|^2=peak/peak_diffraction_limited; Marechal/Ruze S~exp(-sigma_phase^2) and Strehl>0.8 is the common diffraction-limited criterion; single-wavelength scalar diffraction with defocus+primary spherical only, not a calibrated lens prescription (no field/chromatic/higher-order Zernike, no image-path PSF integration yet). Refs #2.\n");
 }
+// ---- Numerical FFT OTF vs analytic diffraction MTF cross-check (Issue #2) ----
+// Incoherent OTF = FFT of the PSF intensity = normalized pupil autocorrelation (Wiener-
+// Khinchin). For a diffraction-limited circular pupil the MTF vs normalized cutoff frequency
+// nu=f/f_c is MTF(nu)=(2/pi)(acos nu - nu sqrt(1-nu^2)) for 0<=nu<=1 and 0 beyond; the pupil
+// autocorrelation support (OTF passband) has radius 2a bins for a pupil of radius a.
+struct OtfResult {
+    bool ok=false;
+    int n=0, a_px=0, cutoff_bins=0;
+    double max_err=1.0;   // max |FFT MTF - analytic| over passband nu in ~[0.1,0.9]
+    double beyond=1.0;    // max FFT MTF well beyond cutoff (should be ~0)
+    double mtf_dc=0.0;    // FFT MTF at r=0 (must normalize to 1)
+    double nu[4]={0,0,0,0}, fftv[4]={0,0,0,0}, anv[4]={0,0,0,0};
+};
+static double otf_analytic_mtf(double nu) {
+    const double PI=std::acos(-1.0);
+    if(nu<=0.0) return 1.0;
+    if(nu>=1.0) return 0.0;
+    return (2.0/PI)*(std::acos(nu) - nu*std::sqrt(1.0-nu*nu));
+}
+static OtfResult run_otf_crosscheck() {
+    OtfResult R;
+    const int n=256, a=16;
+    const double cc=(n-1)*0.5;
+    R.n=n; R.a_px=a;
+    std::vector<std::complex<double>> pupil((size_t)n*n,{0.0,0.0});
+    long long open=0;
+    for(int y=0;y<n;++y) for(int x=0;x<n;++x){
+        double dx=x-cc, dy=y-cc;
+        if(dx*dx+dy*dy <= (double)a*a){ pupil[(size_t)y*n+x]={1.0,0.0}; ++open; }
+    }
+    auto Fp=fft2(pupil,n);
+    std::vector<std::complex<double>> psf((size_t)n*n);
+    for(size_t i=0;i<Fp.size();++i){
+        double I=Fp[i].real()*Fp[i].real()+Fp[i].imag()*Fp[i].imag();
+        psf[i]={I,0.0};
+    }
+    auto O=fft2(psf,n); // FFT(|F(p)|^2) = n^2 * pupil autocorrelation = OTF, DC at bin 0
+    double dc=std::abs(O[0]);
+    R.mtf_dc = dc>0.0 ? std::abs(O[0])/dc : 0.0;
+    int rmax=n/2;
+    std::vector<double> sum((size_t)rmax+1,0.0);
+    std::vector<long long> cnt((size_t)rmax+1,0);
+    for(int y=0;y<n;++y) for(int x=0;x<n;++x){
+        int fx = x<n/2 ? x : x-n;
+        int fy = y<n/2 ? y : y-n;
+        int r=(int)std::floor(std::sqrt((double)fx*fx+(double)fy*fy)+0.5);
+        if(r>=0 && r<=rmax){ sum[r]+=std::abs(O[(size_t)y*n+x]); ++cnt[r]; }
+    }
+    auto prof=[&](int r)->double{
+        if(r<0||r>rmax||cnt[r]==0||dc<=0.0) return 0.0;
+        return (sum[r]/(double)cnt[r])/dc;
+    };
+    int cutoff=2*a; R.cutoff_bins=cutoff; // autocorrelation support radius in pupil bins
+    double maxerr=0.0;
+    for(int r=(int)(0.1*cutoff); r<=(int)(0.9*cutoff); ++r){
+        double nu=(double)r/(double)cutoff;
+        maxerr=std::max(maxerr, std::abs(prof(r)-otf_analytic_mtf(nu)));
+    }
+    R.max_err=maxerr;
+    double beyond=0.0;
+    for(int r=cutoff+3; r<=n/4; ++r) beyond=std::max(beyond, prof(r)); // +3 clears pixel-edge overlap
+    R.beyond=beyond;
+    const double targets[4]={0.2,0.4,0.6,0.8};
+    for(int k=0;k<4;++k){
+        int r=(int)std::lround(targets[k]*cutoff);
+        R.nu[k]=(double)r/(double)cutoff;
+        R.fftv[k]=prof(r);
+        R.anv[k]=otf_analytic_mtf(R.nu[k]);
+    }
+    R.ok = R.mtf_dc>0.999 && R.mtf_dc<1.001 && maxerr<0.05 && beyond<0.05 && open>0;
+    return R;
+}
+static void print_otf_report() {
+    OtfResult R=run_otf_crosscheck();
+    std::puts("otf cross-check (Issue #2): numerical FFT OTF=FFT(Airy PSF)=pupil autocorrelation vs analytic circular-aperture diffraction MTF");
+    std::printf("n=%d pupil_radius_px=%d otf_cutoff_bins=%d mtf_dc=%.6f max_passband_err=%.4g beyond_cutoff_leak=%.2g\n",
+        R.n,R.a_px,R.cutoff_bins,R.mtf_dc,R.max_err,R.beyond);
+    std::puts("nu,fft_mtf,analytic_mtf");
+    for(int k=0;k<4;++k) std::printf("%.4f,%.5f,%.5f\n", R.nu[k],R.fftv[k],R.anv[k]);
+    std::fprintf(stderr,"otf_report note: incoherent OTF is the normalized pupil autocorrelation; analytic MTF(nu)=(2/pi)(acos nu - nu sqrt(1-nu^2)), nu=f/f_c, zero past cutoff. Discrete 256/16 FFT/pixelated pupil; passband err<0.05 and beyond-cutoff leak<0.05. Refs #2; FFT-PSF image-path integration and wavefront OTF remain.\n");
+}
 // ---- Polygonal aperture diffraction spikes (Issue #2 continued; Starburst/Spikes) ----
 // Regular N-gon complex pupil, circumradius R samples, amplitude 1 inside / 0 outside.
 // Edge normals at alpha_i = rotation + i*2pi/N, apothem a=R cos(pi/N); a ray at angle th
@@ -991,6 +1072,7 @@ int main(int argc, char** argv) {
     bool mtf_report=false; // Issue #2: diffraction-limited MTF / resolution report
     bool psf_compress_report=false; // Issue #3: synthetic low-rank PSF/SVD compression research report
     bool wavefront_report=false; // Issue #2: Zernike wavefront aberration PSF / Strehl report
+    bool otf_report=false; // Issue #2: numerical FFT OTF vs analytic diffraction MTF report
     for (int i=1;i<argc;++i) {
         if (!std::strcmp(argv[i],"--test")) {test=true;continue;}
         if (!std::strcmp(argv[i],"--diffraction-report")) {diffraction_report=true;continue;}
@@ -999,6 +1081,7 @@ int main(int argc, char** argv) {
         if (!std::strcmp(argv[i],"--mtf-report")) {mtf_report=true;continue;}
         if (!std::strcmp(argv[i],"--psf-compress-report")) {psf_compress_report=true;continue;}
         if (!std::strcmp(argv[i],"--wavefront-report")) {wavefront_report=true;continue;}
+        if (!std::strcmp(argv[i],"--otf-report")) {otf_report=true;continue;}
         if (!std::strcmp(argv[i],"--bench")) {bench=true;continue;}
         if (!std::strcmp(argv[i],"--ptc")) {ptc=true;continue;}
         if (!std::strcmp(argv[i],"--dark-sweep")) {dark_sweep=true;continue;}
@@ -1606,6 +1689,13 @@ int main(int argc, char** argv) {
             wf.s04,wf.marechal04,wf.s07,wf.flux_rel_max,wf.peak0_over_open2,(int)wf.ok);
         sensor_ok = sensor_ok && wf.ok;
         std::printf("wavefront_ok=%d\n",(int)wf.ok);
+        // Numerical FFT OTF vs analytic diffraction MTF (Issue #2): pupil autocorrelation via
+        // FFT(PSF), passband error, beyond-cutoff leakage and DC normalization. Deterministic.
+        OtfResult ot=run_otf_crosscheck();
+        std::printf("otf fft(0.4)=%.3f an(0.4)=%.3f maxerr=%.2g beyond=%.2g dc=%.4f otf_ok=%d\n",
+            ot.fftv[1],ot.anv[1],ot.max_err,ot.beyond,ot.mtf_dc,(int)ot.ok);
+        sensor_ok = sensor_ok && ot.ok;
+        std::printf("otf_ok=%d\n",(int)ot.ok);
         return (worst<.001 && periodic<1e-10 && constant<1e-10 && filtered<1e-10 && filtered_ref<1e-5 && sensor_ok)?0:1;
     }
     if (bench) {
@@ -1766,6 +1856,11 @@ int main(int argc, char** argv) {
     if (wavefront_report) {
         // Issue #2 Zernike wavefront aberration PSF / Strehl + Marechal report (research proxy).
         print_wavefront_report();
+        return 0;
+    }
+    if (otf_report) {
+        // Issue #2 numerical FFT OTF vs analytic diffraction MTF cross-check.
+        print_otf_report();
         return 0;
     }
     if (banding) {
