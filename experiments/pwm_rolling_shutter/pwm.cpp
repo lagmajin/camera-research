@@ -133,24 +133,30 @@ int patch_index(int x,int y,int w,int h){
     return row*3+col;
 }
 struct WbFailure {
-    std::array<double,3> gains_gw, gains_ideal, gains_sog, gains_ge;
-    std::array<double,3> neutral_after_gw, neutral_after_sog, neutral_after_ge;
-    double spread_pct, spread_sog_pct, spread_ge_pct;
+    std::array<double,3> gains_gw, gains_ideal, gains_sog, gains_ge, gains_ge_opt;
+    std::array<double,3> neutral_after_gw, neutral_after_sog, neutral_after_ge, neutral_after_ge_opt;
+    double spread_pct, spread_sog_pct, spread_ge_pct, spread_ge_opt_pct;
 };
 // Forward declarations (defined below evaluate_wb_methods).
 std::array<double,3> gains_from_estimate(const std::array<double,3>& est);
 std::array<double,3> shades_estimate(const std::vector<std::array<double,3>>& rgb, double p=4.0);
 std::array<double,3> grayedge_estimate(const std::vector<std::array<double,3>>& rgb, int w, int h);
 double spread_pct_of(const std::array<double,3>& v);
-// Electron-domain scene simulation: mosaic -> demosaic -> gray-world / shades-of-gray /
-// gray-edge, then compare the residual spread of the neutral patches against the
-// ideal (neutral-patch) gains.
+// Electron-domain scene simulation: optical RGB -> CFA mosaic -> demosaic ->
+// gray-world / shades-of-gray / gray-edge, then compare the residual spread of the
+// neutral patches against the ideal (neutral-patch) gains. `full` keeps the pre-CFA
+// optical RGB as an oracle so Gray-Edge can also be measured without the CFA/demosaic path.
 WbFailure evaluate_wb_methods(const std::array<double,3>& eps_c, double exposure, int w, int h, bool colored) {
     std::vector<double> mos((size_t)w*h);
+    std::vector<std::array<double,3>> full((size_t)w*h);
     for(int y=0;y<h;++y) for(int x=0;x<w;++x){
+        int pi=patch_index(x,y,w,h);
         int ch=bayer_channel(x,y);
-        double r = colored ? kPatchRefl[patch_index(x,y,w,h)][ch] : 1.0;
-        mos[(size_t)y*w+x]=eps_c[ch]*exposure*r;
+        for(int c=0;c<3;++c){
+            double rc = colored ? kPatchRefl[pi][c] : 1.0;
+            full[(size_t)y*w+x][c]=eps_c[c]*exposure*rc;
+        }
+        mos[(size_t)y*w+x]=full[(size_t)y*w+x][ch]; // CFA samples the one channel at this site
     }
     auto rgb=demosaic_bilinear(mos,w,h);
     std::vector<std::array<double,3>> all_in, neu_in;
@@ -167,13 +173,20 @@ WbFailure evaluate_wb_methods(const std::array<double,3>& eps_c, double exposure
     out.gains_ideal=wb_auto_gains(neu_in);
     out.gains_sog=gains_from_estimate(shades_estimate(all_in));
     out.gains_ge=gains_from_estimate(grayedge_estimate(rgb,w,h));
+    // Oracle Gray-Edge on the pre-CFA optical RGB: no CFA subsampling and no bilinear
+    // demosaic gradient transfer. The gap vs gains_ge isolates the measurement-path
+    // (RGGB CFA + demosaic) contribution to naive demosaiced-CFA Gray-Edge's error; the
+    // optical estimate still fails when the scene's own edges are not achromatic-average.
+    out.gains_ge_opt=gains_from_estimate(grayedge_estimate(full,w,h));
     auto neutral_after=[&](const std::array<double,3>& g){ std::array<double,3> r; for(int c=0;c<3;++c) r[c]=neu_mean[c]*g[c]; return r; };
     out.neutral_after_gw=neutral_after(out.gains_gw);
     out.neutral_after_sog=neutral_after(out.gains_sog);
     out.neutral_after_ge=neutral_after(out.gains_ge);
+    out.neutral_after_ge_opt=neutral_after(out.gains_ge_opt);
     out.spread_pct = spread_pct_of(out.neutral_after_gw);
     out.spread_sog_pct = spread_pct_of(out.neutral_after_sog);
     out.spread_ge_pct = spread_pct_of(out.neutral_after_ge);
+    out.spread_ge_opt_pct = spread_pct_of(out.neutral_after_ge_opt);
     return out;
 }
 // Illuminant estimators -> gains. gains_from_estimate normalises so the three
@@ -702,6 +715,10 @@ int main(int argc, char** argv) {
             fail.neutral_after_ge[0],fail.neutral_after_ge[1],fail.neutral_after_ge[2]);
         std::fprintf(stderr,"wb_methods colored gains_sog=%.9g,%.9g,%.9g gains_ge=%.9g,%.9g,%.9g\n",
             fail.gains_sog[0],fail.gains_sog[1],fail.gains_sog[2],fail.gains_ge[0],fail.gains_ge[1],fail.gains_ge[2]);
+        std::fprintf(stderr,"wb_methods optical_ge colored opt_spread=%.9g dem_spread=%.9g opt_gains_ge=%.9g,%.9g,%.9g dem_gains_ge=%.9g,%.9g,%.9g\n",
+            fail.spread_ge_opt_pct,fail.spread_ge_pct,
+            fail.gains_ge_opt[0],fail.gains_ge_opt[1],fail.gains_ge_opt[2],
+            fail.gains_ge[0],fail.gains_ge[1],fail.gains_ge[2]);
         std::fprintf(stderr,"wb_methods uniform gw_spread=%.9g sog_spread=%.9g ge_spread=%.9g neutral_ge=%.9g,%.9g,%.9g gains_ge=%.9g,%.9g,%.9g\n",ctrl.spread_pct,ctrl.spread_sog_pct,ctrl.spread_ge_pct,ctrl.neutral_after_ge[0],ctrl.neutral_after_ge[1],ctrl.neutral_after_ge[2],ctrl.gains_ge[0],ctrl.gains_ge[1],ctrl.gains_ge[2]);
         return 0;
     }
