@@ -322,9 +322,10 @@ void apply_chromatic_aberration(std::vector<std::array<double,3>>& rgb, int w, i
 // r_u=rd/scale, sampled with the same bilinear edge-replicate resampler as CA. k1>0 displaces
 // off-axis content outward, k1<0 inward. Barrel/pincushion sign-to-name is mapping/convention
 // dependent (sources disagree on the k1 sign); this is a research proxy, not a calibrated lens
-// prescription, and decentering/tangential distortion is not modelled. k1=0 is identity (skip).
+// prescription. First-order Brown-Conrady decentering/tangential terms p1,p2 are included
+// (Issue #7 decentration/tilt proxy); k1=0 and p1=p2=0 is identity (skip).
 void warp_distortion_plane(const std::vector<double>& src, std::vector<double>& dst,
-                           int w, int h, double k1) {
+                           int w, int h, double k1, double p1=0.0, double p2=0.0) {
     dst.assign(src.size(), 0.0);
     double cx=(w-1)*0.5, cy=(h-1)*0.5;
     double r_corner=std::sqrt(cx*cx+cy*cy);
@@ -344,7 +345,14 @@ void warp_distortion_plane(const std::vector<double>& src, std::vector<double>& 
         double scale=1.0+k1*rn*rn;
         if(scale<=1e-6) scale=1e-6; // keep inverse map finite for large |k1| (out of valid range)
         double inv=1.0/scale;
-        double sx=cx+dx*inv, sy=cy+dy*inv; // = c + radial_unit*(rd/scale)
+        double xu=dx*inv, yu=dy*inv; // first-order inverse radial ideal offset (pixels)
+        // Brown-Conrady decentering/tangential terms (p1,p2), first-order inverse evaluated at
+        // the output normalized radius (half-diagonal); mapped back to pixels via r_corner.
+        double xn=dx/r_corner, yn=dy/r_corner, r2=rn*rn;
+        double txn=2.0*p1*xn*yn + p2*(r2+2.0*xn*xn);
+        double tyn=p1*(r2+2.0*yn*yn) + 2.0*p2*xn*yn;
+        double sx=cx+xu - txn*r_corner;
+        double sy=cy+yu - tyn*r_corner;
         dst[(size_t)y*w+x]=sample(sx,sy);
     }
 }
@@ -1221,6 +1229,32 @@ int main(int argc, char** argv) {
         }
         sensor_ok = sensor_ok && dist_ok;
         std::printf("dist_ok=%d\n",(int)dist_ok);
+        // Brown-Conrady tangential/decentering p1/p2 core (Issue #7): additive off-axis effect,
+        // while an on-axis delta peak stays centred (tangential terms vanish at r=0). Structural.
+        bool tang_ok=true;
+        {
+            const int TW=65,TH=65; const double TC=(TW-1)*0.5; // 32
+            auto warp_t=[&](int dx,int dy,double k1,double p1,double p2){
+                std::vector<double> src((size_t)TW*TH,0.0), dst;
+                src[(size_t)((int)TC+dy)*TW+((int)TC+dx)]=1.0;
+                warp_distortion_plane(src,dst,TW,TH,k1,p1,p2);
+                return dst;
+            };
+            std::vector<double> z=warp_t(20,0,0.0,0.0,0.0);
+            std::vector<double> t=warp_t(20,0,0.0,0.02,0.0);
+            std::vector<double> cP=warp_t(0,0,0.0,0.02,0.02);
+            double zdiff=0.0;
+            for(size_t i=0;i<z.size();++i) zdiff+=std::abs(t[i]-z[i]);
+            size_t peak=0;
+            for(size_t i=1;i<cP.size();++i) if(cP[i]>cP[peak]) peak=i;
+            size_t center_idx=(size_t)TC*TW+(size_t)TC;
+            double center_val=cP[center_idx];
+            tang_ok = zdiff>1e-4 && center_val>0.5 && peak==center_idx;
+            std::printf("tangent p1=0.02 offaxis_diff=%.4g center_val=%.3f tang_ok=%d\n",
+                zdiff, center_val, (int)tang_ok);
+        }
+        sensor_ok = sensor_ok && tang_ok;
+        std::printf("tang_ok=%d\n",(int)tang_ok);
         return (worst<.001 && periodic<1e-10 && constant<1e-10 && filtered<1e-10 && filtered_ref<1e-5 && sensor_ok)?0:1;
     }
     if (bench) {
