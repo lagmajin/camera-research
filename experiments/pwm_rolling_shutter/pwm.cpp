@@ -455,6 +455,32 @@ void veiling_glare_mix(std::vector<double>& a, double g) {
     double m=plane_mean(a);
     for(double& v:a) v=(1.0-g)*v + g*m;
 }
+// ---- Diffraction-limited incoherent MTF / resolution (Issue #2: 解像度/MTF) ----
+// Incoherent circular-pupil OTF is the normalized pupil autocorrelation; its closed form
+// in x=f/f_c (f_c=1/(lambda N_f) incoherent cutoff) is the diffraction MTF below.
+double diffraction_mtf_norm(double x) {
+    const double PI=std::acos(-1.0);
+    if (!(x>0.0)) return 1.0; // x<=0 (and x==0): MTF(0)=1
+    if (x>=1.0) return 0.0;   // at/beyond the incoherent cutoff
+    double root=std::sqrt(std::max(0.0,1.0-x*x));
+    return (2.0/PI)*(std::acos(x) - x*root);
+}
+double diffraction_cutoff_cycles_mm(double lambda_nm, double f_number) {
+    double lambda_mm=lambda_nm*1e-6; // nm -> mm
+    return 1.0/(lambda_mm*f_number); // f_c = 1/(lambda N_f), cycles/mm
+}
+double cycles_mm_to_cycles_px(double cyc_mm, double pixel_pitch_um) {
+    return cyc_mm*(pixel_pitch_um*1e-3); // pitch um -> mm
+}
+// Normalized frequency x50 where MTF=0.5 (bisection; MTF is monotone decreasing on [0,1]).
+double diffraction_mtf50_x() {
+    double lo=0.0, hi=1.0; // MTF(lo)=1>0.5, MTF(hi)=0<0.5
+    for(int it=0;it<60;++it){
+        double mid=(lo+hi)*0.5;
+        if(diffraction_mtf_norm(mid)>0.5) lo=mid; else hi=mid;
+    }
+    return (lo+hi)*0.5;
+}
 std::array<double,3> illuminant_eps(const std::string& illuminant, double temp, double mono_nm, double photons, double step) {
     auto gg=spectral::make_grid(step);
     std::vector<double> S = illuminant=="blackbody" ? spectral::spectrum_blackbody(gg,temp)
@@ -578,11 +604,13 @@ int main(int argc, char** argv) {
     bool diffraction_report=false; // Issue #2: FFT circular-aperture Airy diffraction report
     bool spike_report=false; // Issue #2: polygonal aperture diffraction spikes / Starburst report
     bool glare_report=false; // Issue #9: veiling-glare wide-component + black-target metric report
+    bool mtf_report=false; // Issue #2: diffraction-limited MTF / resolution report
     for (int i=1;i<argc;++i) {
         if (!std::strcmp(argv[i],"--test")) {test=true;continue;}
         if (!std::strcmp(argv[i],"--diffraction-report")) {diffraction_report=true;continue;}
         if (!std::strcmp(argv[i],"--spike-report")) {spike_report=true;continue;}
         if (!std::strcmp(argv[i],"--glare-report")) {glare_report=true;continue;}
+        if (!std::strcmp(argv[i],"--mtf-report")) {mtf_report=true;continue;}
         if (!std::strcmp(argv[i],"--bench")) {bench=true;continue;}
         if (!std::strcmp(argv[i],"--ptc")) {ptc=true;continue;}
         if (!std::strcmp(argv[i],"--dark-sweep")) {dark_sweep=true;continue;}
@@ -1046,6 +1074,27 @@ int main(int argc, char** argv) {
         }
         sensor_ok = sensor_ok && glare_ok;
         std::printf("glare_ok=%d\n",(int)glare_ok);
+        // Issue #2 resolution/MTF: analytic incoherent circular-pupil diffraction MTF.
+        bool mtf_ok=true;
+        {
+            double x50=diffraction_mtf50_x();
+            double m0=diffraction_mtf_norm(0.0), m1=diffraction_mtf_norm(1.0);
+            double mh=diffraction_mtf_norm(0.5), m4=diffraction_mtf_norm(0.4);
+            bool mono=true; double prev=2.0;
+            for(int i=0;i<=20;++i){ double v=diffraction_mtf_norm(i/20.0); if(v>prev+1e-12) mono=false; prev=v; }
+            double fc_mm=diffraction_cutoff_cycles_mm(550.0,2.8);
+            double fc_px=cycles_mm_to_cycles_px(fc_mm,1.0);
+            double N_cross=2.0*1.0/(550.0*1e-3); // pitch/lambda both um (1.0um pitch, 0.55um lambda)
+            // Known diffraction MTF values: MTF(0.5 f_c)~0.391, MTF(0.4 f_c)~0.505, MTF50~0.40 f_c;
+            // f_c=1/(lambda N)=649 cy/mm at 550nm/F2.8 -> 0.649 cy/px at 1um pitch; Nyquist cross N~3.64.
+            mtf_ok = m0>0.999 && m1<1e-9 && mh>0.38 && mh<0.40 && m4>0.49 && m4<0.52
+                     && x50>0.38 && x50<0.43 && mono
+                     && std::abs(fc_mm-649.4)<2.0 && std::abs(fc_px-0.649)<0.01 && std::abs(N_cross-3.636)<0.01;
+            std::printf("mtf MTF0=%.4g MTF1=%.4g MTF(0.4)=%.4g MTF(0.5)=%.4g x50=%.4g fc_mm=%.2f fc_px=%.4g Ncross=%.3f mono=%d mtf_ok=%d\n",
+                m0,m1,m4,mh,x50,fc_mm,fc_px,N_cross,(int)mono,(int)mtf_ok);
+        }
+        sensor_ok = sensor_ok && mtf_ok;
+        std::printf("mtf_ok=%d\n",(int)mtf_ok);
         return (worst<.001 && periodic<1e-10 && constant<1e-10 && filtered<1e-10 && filtered_ref<1e-5 && sensor_ok)?0:1;
     }
     if (bench) {
@@ -1176,6 +1225,26 @@ int main(int argc, char** argv) {
             std::printf("%d,%.6g,%.6g,%.6g,%.6g,%.5f,%.3g\n",t,area,mean_in,tlevel,wlevel,100.0*ratio,flux_rel);
         }
         std::fprintf(stderr,"glare_report note: full-screen average mix is the WIDE component only; discrete ghost paths/Fresnel/coating/upper-bound omission are Issue #9 local-peak work. The ratio falls as black-target area grows because the frame mean drops; hold target area and off-screen light fixed in enumeration-vs-approximation comparisons.\n");
+        return 0;
+    }
+    if (mtf_report) {
+        // Issue #2 resolution/MTF: diffraction-limited incoherent circular-aperture MTF.
+        // f_c=1/(lambda N_f) cycles/mm; sensor Nyquist=1/(2 pitch). F1.4-F22 cutoff + MTF50.
+        const double lam_nm=550.0, pitch_um=(pixel_pitch_um>0.0?pixel_pitch_um:1.0);
+        double x50=diffraction_mtf50_x();
+        std::printf("mtf diffraction-limited circular aperture lambda=%.0fnm pitch=%.3gum mtf50_x=%.4g (fraction of f_c)\n",
+            lam_nm,pitch_um,x50);
+        std::puts("f_number,f_cycles_per_mm,f_cycles_per_px,nyquist_cycles_per_px,mtf50_cycles_per_px,diffraction_before_nyquist");
+        for(double Nf : {1.4,2.0,2.8,4.0,5.6,8.0,11.0,16.0,22.0}){
+            double fc_mm=diffraction_cutoff_cycles_mm(lam_nm,Nf);
+            double fc_px=cycles_mm_to_cycles_px(fc_mm,pitch_um);
+            const double nyq=0.5;
+            double mtf50_px=x50*fc_px;
+            std::printf("%.2g,%.6g,%.6g,%.3g,%.6g,%d\n",Nf,fc_mm,fc_px,nyq,mtf50_px,(fc_px<nyq)?1:0);
+        }
+        double N_cross=2.0*pitch_um/(lam_nm*1e-3); // pitch/lambda both um: N where f_c,px = Nyquist 0.5
+        std::fprintf(stderr,"mtf_report x50=%.4g f_c=1/(lambda N); diffraction cutoff crosses sensor Nyquist at N~%.2g for pitch %.2gum (lambda %.0fnm)\n",
+            x50,N_cross,pitch_um,lam_nm);
         return 0;
     }
     if (banding) {

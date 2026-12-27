@@ -64,6 +64,7 @@ CSVの各行は行番号、露光開始時刻（µs）、理想矩形波の時�
 | --diffraction-report | Issue #2 波動光学: 円形瞳 FFT 回折 PSF の Airy 第一暗環検証と F1.4–F22 の 2.44λN 表を stdout に出力（計測モード、要約は stderr） | なし |
 | --spike-report | Issue #2/Starburst: 多角形絞り（4/6/8辺）の FFT 回折光条と光条数則・十字スパイク比を stdout に出力（計測モード） | なし |
 | --glare-report | Issue #9: 広域 veiling-glare 全画面平均ミキシングと黒標的の迷光比（面積スイープ・フラックス保存）を固定条件で stdout に出力（計測モード） | なし |
+| --mtf-report | Issue #2: 回折制限 MTF（円形瞳 OTF）のカットオフ・MTF50・Nyquist 関係を F1.4–F22 で stdout に出力（計測モード） | なし |
 
 理想矩形波の時間積分は完全周期の積分と端の積分を足す。位相を含むため負の時刻にも対応する。残光はPWM入力に対する単一時定数の一次遅れを周期定常状態で解いた簡略モデル。`--tau-us 0` は残光なし。LEDと蛍光体の実測モデルではない。
 
@@ -364,6 +365,28 @@ Issue #9 の残り（このコミットでは閉じない）: レンズ内二回
 
 - [Imatest Veiling Glare（EOS 20D, 24-70mm F2.8L @70mm F8, no-filter RAW: 0.391%）](https://docs.imatest.com/2020.2/veilingglare)
 - [led-research 実験103-facets note（全画面平均ミキシング 0.39096%、camera-research 0107c16 ビルドで HAIP BlackBox 公開測定と比較）](https://github.com/lagmajin/led-research/blob/b2cb318/experiments/simulation/103-facets/note.md)
+
+### 回折制限 MTF と解像度（Issue #2 の解像度/MTF 部分）
+
+`--mtf-report` は、回折制限のインコヒーレント円形瞳 OTF（=瞳関数の自己相関）の閉形式 MTF を計算する。規格化周波数 x=f/f_c（`f_c=1/(λN)` がインコヒーレント遮断周波数 [cycles/mm]、N=F値）で `MTF(x)=(2/π)[acos(x)−x√(1−x²)]`（0≤x≤1、x>1 で 0）。センサ上の cycles/pixel は cycles/mm × 画素ピッチ[mm]、Nyquist は 0.5 cy/px。
+
+550nm・画素ピッチ 1µm の一実行（決定論的・rng なし）: `MTF(0.4 f_c)=0.505`、`MTF(0.5 f_c)=0.391`、MTF50=**0.404 f_c**。F2.8 で f_c=649 cy/mm=0.649 cy/px と Nyquist 0.5 を上回り（レンズが 1µm センサより高解像で、この領域は AA/OLPF とエイリアシングが効く）、N≈3.6 で f_c が Nyquist と交差、それより絞ると回折が Nyquist 前の解像度を決める（F4=0.455 cy/px、F8=0.227、F22=0.083）。F1.4–F22 の f_c [cy/mm]・[cy/px]・MTF50・回折先行フラグを `--mtf-report` が表で出す。
+
+`--test` に `mtf_ok` を固定: MTF(0)=1、MTF(f≥f_c)=0、単調非増加、MTF(0.5)=0.38–0.40、MTF(0.4)=0.49–0.52、MTF50=0.38–0.43 f_c、f_c(550nm,F2.8)=649.35 cy/mm・0.649 cy/px、Nyquist 交差 N=3.636。全テスト緑。
+
+```sh
+./pwm --mtf-report
+./pwm --test   # mtf_ok=1
+```
+
+Issue #2 の残り（Airy/Spike/MTF とも Issue は閉じない）: FFT PSF からの数値 OTF（瞳自己相関）と解析 MTF の突合、複素瞳への波面収差、多角形/開口形状 MTF、広帯域多波長、MTF/光条の画像経路（`--psf`/デモザイク/WB）への統合、格子解像度ごとの誤差・計算時間。円形・単色・収差なしの解析 Airy/MTF がそれらの基準になる。
+
+参考（ネット検索で確認）:
+
+- [OTF/MTF of diffraction-limited imaging systems (Montana State, EELE582)](https://www.montana.edu/jshaw/documents/18%20EELE582_S15_OTFMTF.pdf)
+- [Spatial cutoff frequency — Wikipedia](https://en.wikipedia.org/wiki/Spatial_cutoff_frequency)
+- [MTF — Telescope Optics（OTF は正規化した射出瞳自己相関）](https://telescope-optics.net/mtf.htm)
+- [Diffraction, Optimum Aperture, and Defocus — Imatest](https://www.imatest.com/imaging/diffraction-and-optimum-aperture/)
 
 ## 実験記録
 
