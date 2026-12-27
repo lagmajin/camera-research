@@ -356,13 +356,14 @@ void warp_distortion_plane(const std::vector<double>& src, std::vector<double>& 
         dst[(size_t)y*w+x]=sample(sx,sy);
     }
 }
-void apply_distortion(std::vector<std::array<double,3>>& rgb, int w, int h, double k1) {
-    if (k1==0.0 || rgb.empty()) return;
+void apply_distortion(std::vector<std::array<double,3>>& rgb, int w, int h, double k1,
+                      double p1=0.0, double p2=0.0) {
+    if (((k1==0.0 && p1==0.0 && p2==0.0)) || rgb.empty()) return;
     std::vector<std::array<double,3>> out(rgb.size());
     for(int c=0;c<3;++c){
         std::vector<double> src(rgb.size()), dst;
         for(size_t i=0;i<rgb.size();++i) src[i]=rgb[i][c];
-        warp_distortion_plane(src,dst,w,h,k1);
+        warp_distortion_plane(src,dst,w,h,k1,p1,p2);
         for(size_t i=0;i<rgb.size();++i) out[i][c]=dst[i];
     }
     rgb.swap(out);
@@ -983,6 +984,7 @@ int main(int argc, char** argv) {
     double ca_strength=0.0; // lateral chromatic aberration: fractional radial R/B magnification
     double vignetting_deg=0.0; // natural cos^4 lens vignetting corner half-field angle [deg], 0=off
     double distortion_k1=0.0; // radial geometric lens distortion (Brown-Conrady-style), 0=off
+    double tangent_p1=0.0, tangent_p2=0.0; // Brown-Conrady decentering/tangential coefficients (Issue #7), 0=off
     bool diffraction_report=false; // Issue #2: FFT circular-aperture Airy diffraction report
     bool spike_report=false; // Issue #2: polygonal aperture diffraction spikes / Starburst report
     bool glare_report=false; // Issue #9: veiling-glare wide-component + black-target metric report
@@ -1026,7 +1028,7 @@ int main(int argc, char** argv) {
             else throw std::runtime_error("--psf must be none, diffract or gaussian");
             continue;
         }
-        if (!std::strcmp(argv[i],"--f-number") || !std::strcmp(argv[i],"--pixel-pitch-um") || !std::strcmp(argv[i],"--psf-sigma-px") || !std::strcmp(argv[i],"--ca") || !std::strcmp(argv[i],"--vignetting") || !std::strcmp(argv[i],"--distortion")) {
+        if (!std::strcmp(argv[i],"--f-number") || !std::strcmp(argv[i],"--pixel-pitch-um") || !std::strcmp(argv[i],"--psf-sigma-px") || !std::strcmp(argv[i],"--ca") || !std::strcmp(argv[i],"--vignetting") || !std::strcmp(argv[i],"--distortion") || !std::strcmp(argv[i],"--tangent-p1") || !std::strcmp(argv[i],"--tangent-p2")) {
             const char* flag=argv[i];
             if (i+1>=argc) throw std::runtime_error("missing optics value");
             double v=std::atof(argv[++i]);
@@ -1035,6 +1037,8 @@ int main(int argc, char** argv) {
             else if (!std::strcmp(flag,"--ca")) ca_strength=v;
             else if (!std::strcmp(flag,"--vignetting")) vignetting_deg=v;
             else if (!std::strcmp(flag,"--distortion")) distortion_k1=v;
+            else if (!std::strcmp(flag,"--tangent-p1")) tangent_p1=v;
+            else if (!std::strcmp(flag,"--tangent-p2")) tangent_p2=v;
             else psf_sigma_px=v;
             continue;
         }
@@ -1561,6 +1565,30 @@ int main(int argc, char** argv) {
             std::printf("tangent p1=0.02 offaxis_diff=%.4g center_val=%.3f tang_ok=%d\n",
                 zdiff, center_val, (int)tang_ok);
         }
+        // RGB wrapper / image-path forward (Issue #7): apply_distortion forwards p1/p2 and is
+        // active for tangential-only (k1=0). Off-axis RGB delta changes; on-axis peak stays put.
+        {
+            bool dec_ok=true;
+            const int DW=65,DH=65; const double DC=(DW-1)*0.5;
+            auto mkrgb=[&](int dx,int dy){
+                std::vector<std::array<double,3>> im((size_t)DW*DH,{0.0,0.0,0.0});
+                im[(size_t)((int)DC+dy)*DW+((int)DC+dx)]={1.0,1.0,1.0};
+                return im;
+            };
+            std::vector<std::array<double,3>> z=mkrgb(20,0), t=mkrgb(20,0), c=mkrgb(0,0);
+            apply_distortion(z,DW,DH,0.0,0.0,0.0); // all-zero -> early return identity
+            apply_distortion(t,DW,DH,0.0,0.02,0.0);
+            apply_distortion(c,DW,DH,0.0,0.02,0.02);
+            double zd=0.0;
+            for(size_t i=0;i<z.size();++i) for(int ch=0;ch<3;++ch) zd+=std::abs(t[i][ch]-z[i][ch]);
+            size_t peak=0;
+            for(size_t i=1;i<c.size();++i) if(c[i][0]>c[peak][0]) peak=i;
+            size_t cidx=(size_t)DC*DW+(size_t)DC;
+            double cval=c[cidx][0];
+            dec_ok = zd>1e-4 && cval>0.5 && peak==cidx;
+            tang_ok = tang_ok && dec_ok;
+            std::printf("decenter rgb p1=0.02 offaxis_diff=%.4g center_val=%.3f dec_ok=%d\n", zd,cval,(int)dec_ok);
+        }
         sensor_ok = sensor_ok && tang_ok;
         std::printf("tang_ok=%d\n",(int)tang_ok);
         // Low-rank PSF compression core (Issue #3): synthetic rank-2 bank + Jacobi SVD and
@@ -1861,7 +1889,8 @@ int main(int argc, char** argv) {
         if (vignetting_deg>0.0) apply_vignetting(opt,width,h,vignetting_deg);
         // Geometric radial distortion (achromatic lens aberration) on the same pre-CFA linear
         // optical buffer; composed as an independent first-order lens-transfer layer. Off by default.
-        if (distortion_k1!=0.0) apply_distortion(opt,width,h,distortion_k1);
+        if (distortion_k1!=0.0 || tangent_p1!=0.0 || tangent_p2!=0.0)
+            apply_distortion(opt,width,h,distortion_k1,tangent_p1,tangent_p2);
         // Pass 2: apply the row's rolling-shutter/PWM exposure average m(y) to the blurred
         // optics, then CFA sample + per-pixel sensor (PRNU/dark/DSNU, shot+read, quantise). The
         // single apply_charge rng call per pixel stays in raster order; with psf=none blurred Q

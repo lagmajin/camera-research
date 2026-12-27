@@ -440,7 +440,7 @@ Sources:
 - [Brown-Conrady Distortion — vision-calibration Book（k1 符号規約）](https://vitalyvorobyev.github.io/calibration-rs/distortion.html)
 - [Distortion Correction（Brown-Conrady k1/k2、逆写像 bilinear）— 555Tools](https://555tools.com/en/tools/distortion-correction)
 
-**接線/偏心（decentering）項 p1/p2 の追加**: Brown-Conrady の一次接線項を `warp_distortion_plane` に追加した（正規化座標の逆写像。`p1=p2=0` で半径のみの経路と完全一致）。`--test` に `tang_ok` を固定（k1=0・p1=0.02 の軸外デルタで出力差 0.355、軸上デルタのピークは中心に留まり中心値 1.000、rng なし）。なお本文で「偏心・接線歪みは未モデル」とした記述のうち、一次 p1/p2 の**数値コアと単体テストは追加済み**で、画像/CLI パスへの p1/p2 露出と実レンズ処方による較正が未実装という意味である。半径 k1 は `--distortion` で画像利用できるが、接線係数は現状テスト/ライブラリコアのみ。二次 k2/k3、多項式化された偏心・傾き、製造公差は引き続き Issue #1/#7 のレンズデータ前提。
+**接線/偏心（decentering）項 p1/p2 の追加**: Brown-Conrady の一次接線項を `warp_distortion_plane` に追加した（正規化座標の逆写像。`p1=p2=0` で半径のみの経路と完全一致）。`--test` に `tang_ok` を固定（k1=0・p1=0.02 の軸外デルタで出力差 0.355、軸上デルタのピークは中心に留まり中心値 1.000、rng なし）。なお本文で「偏心・接線歪みは未モデル」とした記述のうち、一次 p1/p2 の**数値コア・単体テスト・CLI/画像パス露出は追加済み**である。`--tangent-p1`/`--tangent-p2`（既定 0。`--distortion k1` と独立に接線項のみでも発火し、p1=p2=0 なら既存出力と完全一致）で pre-CFA 光学バッファへ適用される。`--test` の `decenter rgb ... dec_ok=1` が RGB ラッパーの軸外効果と軸上ピーク不動を固定する（65×65・p1=0.02 で offaxis_diff=1.066、中心値 1.000、rng なし）。実レンズ処方による p1/p2 の較正と、二次 k2/k3、多項式化された偏心・傾き、製造公差は引き続き Issue #1/#7 のレンズデータ前提。
 
 ### 低ランク PSF 圧縮コア（Issue #3 研究メモのデータ不要部分を実装）
 
