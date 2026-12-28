@@ -2391,9 +2391,9 @@ int main(int argc, char** argv) {
         // disk blur. Ridge on the raw 25 patch taps + bias (no nonlinear hidden layer) should recover
         // the normalized 13-tap disk PSF and reproduce held-out blur to ~fp precision -- the correct
         // exact surrogate for a linear convolution, vs the approximate nonlinear patch-ELM above.
-        bool lin2_ok=true; double l2_tr=0,l2_te=0; int l2_P=0;
+        bool lin2_ok=true; double l2_tr=0,l2_te=0;
         {
-            const int W=32,HH=32,R=2,K=25; const int P=K+1; l2_P=P;
+            const int W=32,HH=32,R=2,K=25; const int P=K+1;
             auto make_img=[&](unsigned seed){ std::mt19937 g(seed); std::uniform_real_distribution<double> d(0.0,1.0);
                 std::vector<double> im((size_t)W*HH); for(double&x:im) x=d(g); return im; };
             std::vector<double> A=make_img(101), B=make_img(202);
