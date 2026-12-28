@@ -623,7 +623,7 @@ k1 を与えて歪み画像を作る前向きシミュレーションと対照�
 
 薄レンズ DoF コアの像側 CoC 直径（mm）を、画像 defocus レイヤ `--defocus-blur` のカーネル半径（px）に変換する `coc_mm_to_defocus_radius_px` / 逆変換を追加した（画素ピッチ pitch_um µm、半径 = CoC_um/(2 pitch_um)）。`--defocus-blur` の手動半径を幾何 defocus 量と対応づける解析ユーティリティで、`--test` の `bridge_ok` が決定論的に検査する（画像/RNG 出力への影響はなし）。
 
-実測（50mm f/2.8・焦点 5m・5µm ピッチ）: 合焦 CoC=0→半径 0、許容 CoC 30µm は 5µm ピッチで直径 6px＝**半径 3.00px** の既知アンカー、物体 20m の CoC 0.1353mm は 5µm で 13.53px・1µm で 67.6px・8µm で 8.5px（ピッチに逆比例）、mm↔px 往復変換誤差 0。`--dof-report` の CoC 表には基準ピッチ 5µm での defocus disk 半径 px 列（焦点 5m・物体 2/3/5/10/20m = 27.1/12.0/0/9.0/13.5px）も追加し、`--defocus-blur` の手動半径と対応づけられる。
+実測（50mm f/2.8・焦点 5m・5µm ピッチ）: 合焦 CoC=0→半径 0、許容 CoC 30µm は 5µm ピッチで直径 6px＝**半径 3.00px** の既知アンカー、物体 20m の CoC 0.1353mm は 5µm で 13.53px・1µm で 67.6px・8µm で 8.5px（ピッチに逆比例）、mm↔px 往復変換誤差 0。`--dof-report` の CoC 表には基準ピッチ 5µm での defocus disk 半径 px 列（焦点 5m・物体 2/3/5/10/20m = 27.1/12.0/0/9.0/13.5px）も追加し、`--defocus-blur` の手動半径と対応づけられる。さらに `--test` の `lensmath_ok` が、薄レンズ式 `1/f=1/u+1/v`・相似三角形 CoC・過焦点/近点/遠点の閉形式を実装ヘルパとは別に再導出して絶対値を突合し、浮動小数点誤差（worst 0）で一致することを固定する（順序だけでなく絶対値の独立クロスチェック）。
 
 限界: これは解析的・手動半径の対応づけであり、深度バッファがないため物体距離ごとの自動 bokeh ではない（深度/レンズデータは Issue #1/#7 依存）。幾何 disk は大 defocus 側の近似で、回折/Airy・Zernike 波面 PSF（`--wavefront-report`/`--ee-report`/`--otf-report`）との厳密なクロスオーバーは未検証・主張しない。OPTICS_RESEARCH の DoF/bokeh 統合で番号付き Issue の Refs/クローズはなし。再現は `camera_pwm.exe --test`（`bridge_ok=1`）。
 

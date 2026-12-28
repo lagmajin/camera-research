@@ -2167,6 +2167,35 @@ int main(int argc, char** argv) {
         }
         sensor_ok = sensor_ok && spectral_ok;
         std::printf("spectral_ok=%d\n",(int)spectral_ok);
+        // Independent thin-lens / DoF closed-form cross-check (verification approach: re-derive
+        // image distance, similar-triangle CoC, hyperfocal and near/far limits separately from the
+        // helpers, then compare absolute values -- not just ordering). Deterministic, no RNG.
+        bool lensmath_ok=true; double lm_err=0.0;
+        {
+            const double f=50.0,N=2.8,s=5000.0,c=0.03;
+            auto vimg=[&](double u){ return f*u/(u-f); };
+            double A=f/N;
+            for(double u : {2000.0,3000.0,10000.0,20000.0}){
+                double vs=vimg(s), vu=vimg(u);
+                double coc_ref=A*std::abs(vs-vu)/vu; // independent similar-triangles transcription
+                lm_err=std::max(lm_err,std::abs(coc_ref-coc_image_mm(f,N,s,u)));
+            }
+            double H=f*f/(N*c)+f;
+            double DN_ref=s*(H-f)/(H+s-2.0*f);
+            double DF_ref=s*(H-f)/(H-s); // s=5000 < H~29812 -> finite far limit
+            DofLimits L=dof_limits(f,N,c,s);
+            lm_err=std::max(lm_err,std::abs(H-L.H)/H);
+            lm_err=std::max(lm_err,std::abs(DN_ref-L.DN)/DN_ref);
+            if(!L.far_inf) lm_err=std::max(lm_err,std::abs(DF_ref-L.DF)/DF_ref);
+            for(double u : {s,2000.0,20000.0}){
+                double v=vimg(u);
+                lm_err=std::max(lm_err,std::abs(1.0/f-(1.0/u+1.0/v))); // 1/f = 1/u + 1/v
+            }
+            lensmath_ok = lm_err<1e-7;
+            std::printf("lensmath independent CoC/DoF/lens-eq cross-check worst=%.2g lensmath_ok=%d\n",lm_err,(int)lensmath_ok);
+        }
+        sensor_ok = sensor_ok && lensmath_ok;
+        std::printf("lensmath_ok=%d\n",(int)lensmath_ok);
         return (worst<.001 && periodic<1e-10 && constant<1e-10 && filtered<1e-10 && filtered_ref<1e-5 && sensor_ok)?0:1;
     }
     if (bench) {
