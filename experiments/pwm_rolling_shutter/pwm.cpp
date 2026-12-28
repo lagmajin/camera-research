@@ -875,6 +875,72 @@ void apply_defocus_disk(std::vector<std::array<double,3>>& rgb, int w, int h, do
         for(size_t i=0;i<rgb.size();++i) rgb[i][c]=plane[i];
     }
 }
+// ---- Encircled energy / PSF tail metric (Issue #2 resolution, Issue #3 PSF validation) ----
+// Radial cumulative energy of the monochromatic Airy PSF from an FFT circular pupil. The Airy
+// pattern carries ~0.838 of total energy inside the first dark ring (J1 zero x=3.8317); EE is
+// also the tail/flux integral used to validate measured or low-rank PSFs (Issue #3). Deterministic.
+struct EeResult {
+    bool ok=false;
+    int n=0,a_px=0,ring_bin=0,ee50_bin=0;
+    double flux_rel=1.0, ee_ring=0.0, ee50=0.0;
+    double ee_at[4]={0,0,0,0}, rad_at[4]={0,0,0,0};
+};
+static EeResult run_ee_demo() {
+    EeResult R;
+    const int n=256,a=16;
+    const double cc=(n-1)*0.5;
+    R.n=n; R.a_px=a;
+    std::vector<std::complex<double>> pupil((size_t)n*n,{0.0,0.0});
+    long long open=0;
+    for(int y=0;y<n;++y) for(int x=0;x<n;++x){
+        double dx=x-cc,dy=y-cc;
+        if(dx*dx+dy*dy <= (double)a*a){ pupil[(size_t)y*n+x]={1.0,0.0}; ++open; }
+    }
+    auto F=fft2(pupil,n);
+    int rmax=n/2;
+    std::vector<double> ann((size_t)rmax+1,0.0);
+    double total=0.0;
+    for(int y=0;y<n;++y) for(int x=0;x<n;++x){
+        const std::complex<double>& v=F[(size_t)y*n+x];
+        double I=v.real()*v.real()+v.imag()*v.imag();
+        total+=I;
+        int fx=x<n/2?x:x-n, fy=y<n/2?y:y-n;
+        int r=(int)std::floor(std::sqrt((double)fx*fx+(double)fy*fy)+0.5);
+        if(r>=0&&r<=rmax) ann[r]+=I;
+    }
+    double parseval=(double)n*n*(double)open;
+    R.flux_rel = parseval>0.0 ? std::abs(total-parseval)/parseval : 1.0;
+    std::vector<double> ee((size_t)rmax+1,0.0);
+    double run=0.0; int ee50=-1;
+    for(int r=0;r<=rmax;++r){
+        run+=ann[r];
+        ee[r]= total>0.0 ? run/total : 0.0;
+        if(ee50<0 && ee[r]>=0.5) ee50=r;
+    }
+    int ring=(int)std::lround(0.61*(double)n/(double)a); // Airy first-zero bin (measured 10 at n/a=16)
+    R.ring_bin=ring;
+    R.ee_ring = (ring>=0 && ring<=rmax) ? ee[ring] : 0.0;
+    R.ee50_bin=ee50;
+    R.ee50 = (ee50>=0) ? ee[ee50] : 0.0;
+    const double rads[4]={2.0,4.0,8.0,(double)ring};
+    for(int k=0;k<4;++k){
+        int r=(int)std::lround(rads[k]);
+        if(r<0) r=0; if(r>rmax) r=rmax;
+        R.rad_at[k]=(double)r; R.ee_at[k]=ee[r];
+    }
+    R.ok = R.flux_rel<1e-9 && R.ee_ring>0.70 && R.ee_ring<0.95 && ee50>0 && ee50<ring && ee[ring]>ee[1];
+    return R;
+}
+static void print_ee_report(){
+    EeResult R=run_ee_demo();
+    std::puts("encircled energy (Issue #2 Airy resolution, Issue #3 PSF tail metric): FFT circular-pupil PSF cumulative energy vs radius");
+    std::printf("n=%d pupil_radius_px=%d first_dark_ring_bin=%d flux_rel=%.2g EE_ring=%.4f (Airy theory ~0.838) EE50_radius_bin=%d\n",
+        R.n,R.a_px,R.ring_bin,R.flux_rel,R.ee_ring,R.ee50_bin);
+    std::puts("radius_bin,encircled_energy");
+    for(int k=0;k<4;++k) std::printf("%.0f,%.5f\n",R.rad_at[k],R.ee_at[k]);
+    std::fprintf(stderr,"ee_report note: Airy encircled energy inside the first dark ring is 1-J0(3.8317)^2-J1(3.8317)^2 ~= 0.838; discrete 256/16 FFT gives %.3f. EE/tail integral is the same flux metric for measured/low-rank PSF validation (Issue #3). ee_ok=%d.\n",
+        R.ee_ring,(int)R.ok);
+}
 // ---- Polygonal aperture diffraction spikes (Issue #2 continued; Starburst/Spikes) ----
 // Regular N-gon complex pupil, circumradius R samples, amplitude 1 inside / 0 outside.
 // Edge normals at alpha_i = rotation + i*2pi/N, apothem a=R cos(pi/N); a ray at angle th
@@ -1142,6 +1208,7 @@ int main(int argc, char** argv) {
     bool wavefront_report=false; // Issue #2: Zernike wavefront aberration PSF / Strehl report
     bool otf_report=false; // Issue #2: numerical FFT OTF vs analytic diffraction MTF report
     bool dof_report=false; // Geometric DoF/CoC + defocus disk research report (OPTICS_RESEARCH)
+    bool ee_report=false; // Encircled-energy / PSF tail metric report (Issue #2/#3)
     for (int i=1;i<argc;++i) {
         if (!std::strcmp(argv[i],"--test")) {test=true;continue;}
         if (!std::strcmp(argv[i],"--diffraction-report")) {diffraction_report=true;continue;}
@@ -1152,6 +1219,7 @@ int main(int argc, char** argv) {
         if (!std::strcmp(argv[i],"--wavefront-report")) {wavefront_report=true;continue;}
         if (!std::strcmp(argv[i],"--otf-report")) {otf_report=true;continue;}
         if (!std::strcmp(argv[i],"--dof-report")) {dof_report=true;continue;}
+        if (!std::strcmp(argv[i],"--ee-report")) {ee_report=true;continue;}
         if (!std::strcmp(argv[i],"--bench")) {bench=true;continue;}
         if (!std::strcmp(argv[i],"--ptc")) {ptc=true;continue;}
         if (!std::strcmp(argv[i],"--dark-sweep")) {dark_sweep=true;continue;}
@@ -1796,6 +1864,12 @@ int main(int argc, char** argv) {
         }
         sensor_ok = sensor_ok && dof_ok;
         std::printf("dof_ok=%d\n",(int)dof_ok);
+        // Encircled energy / PSF tail (Issue #2 Airy anchor ~0.838 inside first ring; Issue #3 metric).
+        EeResult ee=run_ee_demo();
+        std::printf("ee ring=%d EE=%.3f (airy~0.838) ee50r=%d fluxrel=%.1e ee_ok=%d\n",
+            ee.ring_bin,ee.ee_ring,ee.ee50_bin,ee.flux_rel,(int)ee.ok);
+        sensor_ok = sensor_ok && ee.ok;
+        std::printf("ee_ok=%d\n",(int)ee.ok);
         return (worst<.001 && periodic<1e-10 && constant<1e-10 && filtered<1e-10 && filtered_ref<1e-5 && sensor_ok)?0:1;
     }
     if (bench) {
@@ -1966,6 +2040,11 @@ int main(int argc, char** argv) {
     if (dof_report) {
         // Geometric DoF/CoC + defocus disk research report (OPTICS_RESEARCH bokeh cluster).
         print_dof_report();
+        return 0;
+    }
+    if (ee_report) {
+        // Encircled-energy / PSF tail metric (Issue #2 Airy, Issue #3 PSF validation).
+        print_ee_report();
         return 0;
     }
     if (banding) {

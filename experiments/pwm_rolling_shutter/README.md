@@ -555,6 +555,31 @@ build\pwm\Release\camera_pwm.exe --dof-report  # DoF/CoC 表と過焦点距離�
 
 標準的な薄レンズ・被写界深度・錯乱円・過焦点距離の公式については [Circle of confusion](https://en.wikipedia.org/wiki/Circle_of_confusion)、[Depth of field](https://en.wikipedia.org/wiki/Depth_of_field)、[Hyperfocal distance](https://en.wikipedia.org/wiki/Hyperfocal_distance) を参照（内部の決定論テストで恒等・順序・光束を検証）。
 
+### 包囲エネルギー（EE）/ PSF 裾メトリクス（Issue #2 解像度・Issue #3 PSF 検証）
+
+FFT 円形瞳 PSF の半径方向累積エネルギー（encircled energy）を追加した（`run_ee_demo`、`--ee-report`、`--test` の `ee_ok`、既定オフ・既存出力/RNG 不変）。Airy パターンは第1暗環（J1 の零点 x=3.8317）までに全エネルギーの約 **0.838** を含む。EE/裾積分は、Issue #3 の実測 PSF・低ランク PSF の光束/尾検証でも使えるメトリクスである（一様場/点光源の光束検査は PSF 圧縮コア側で別途実装済み）。
+
+実測（256 FFT・瞳半径 16px、第1暗環 bin=10）:
+
+| 半径 bin | 包囲エネルギー |
+|---:|---:|
+| 2 | 0.230 |
+| 4 | 0.566（EE50 半径 4） |
+| 8 | 0.834 |
+| 10（第1暗環） | **0.839** |
+
+Airy 理論値 0.838 に対し離散 FFT で 0.839、Parseval 誤差 1.5e-15、`ee_ok=1`（フラックス保存・EE 単調・EE50<暗環・暗環 EE が 0.70–0.95）。Issue #2/#3 は開いたまま `Refs #2 #3`（クローズ/コメント投稿なし）。
+
+再現:
+
+```sh
+cmake --build build/pwm --config Release
+build\pwm\Release\camera_pwm.exe --test        # ee_ok=1 を含む全 *_ok=1、終了コード 0
+build\pwm\Release\camera_pwm.exe --ee-report  # EE vs 半径表と Airy 0.838 注記
+```
+
+Sources: [Airy disk / encircled energy — Wikipedia](https://en.wikipedia.org/wiki/Airy_disk)（第1暗環と包囲エネルギー `1−J0²−J1²`、J1(3.8317)=0 で ~0.838）、[Optical transfer function — Wikipedia](https://en.wikipedia.org/wiki/Optical_transfer_function)。
+
 ## 実験記録
 
 Linux、GCC 14.2、`-O3` の一実行。`./pwm --test` の乱数シードは42。
