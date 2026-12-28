@@ -844,6 +844,16 @@ static double coc_image_mm(double f_mm,double N,double s_mm,double u_mm){
     double vu=f_mm*u_mm/(u_mm-f_mm);
     return (f_mm/N)*std::abs(vs-vu)/vu;
 }
+// Geometric image-plane CoC diameter (mm) <-> uniform defocus-disk kernel radius (sensor px).
+// pitch_um is pixel pitch; disk radius = (CoC_diameter/2)/pixel_pitch_mm = coc_um/(2 pitch_um).
+// This maps the analytic thin-lens blur size to the manual --defocus-blur radius; it does NOT
+// supply per-pixel depth, so depth-driven automatic bokeh still needs a depth buffer.
+static double coc_mm_to_defocus_radius_px(double coc_mm,double pitch_um){
+    return pitch_um>0.0 ? coc_mm*1000.0/(2.0*pitch_um) : 0.0;
+}
+static double defocus_radius_px_to_coc_mm(double radius_px,double pitch_um){
+    return radius_px*2.0*pitch_um/1000.0;
+}
 struct DofLimits { double H=0,DN=0,DF=0,dof=0; bool far_inf=false; };
 // H=f^2/(N c)+f hyperfocal; near/far acceptable-sharp distances for focus s (standard DoF).
 static DofLimits dof_limits(double f_mm,double N,double c_mm,double s_mm){
@@ -2106,6 +2116,28 @@ int main(int argc, char** argv) {
         }
         sensor_ok = sensor_ok && calib_ok;
         std::printf("calib_ok=%d\n",(int)calib_ok);
+        // CoC<->defocus-disk pixel bridge (DoF/bokeh integration): exact known anchor, round-trip,
+        // focus zero and pixel-pitch scaling. Deterministic, no RNG.
+        bool bridge_ok=true; double br_focus=-1,br_far=-1,br_rfar=-1,br_anchor=-1,br_rt=-1,br_p1=-1,br_p8=-1;
+        {
+            const double f=50.0,N=2.8,s=5000.0,pitch=5.0; // 50mm f/2.8 focus 5m, 5um pixels
+            double coc_focus=coc_image_mm(f,N,s,s);
+            double coc_far=coc_image_mm(f,N,s,20000.0);
+            double r_far=coc_mm_to_defocus_radius_px(coc_far,pitch);
+            double r_anchor=coc_mm_to_defocus_radius_px(0.030,5.0); // 30um CoC / 5um -> diameter 6px -> radius 3
+            double rt=0.0; const double cocs[3]={0.03,0.1353,0.27}; const double pits[3]={1.0,5.0,8.0};
+            for(double c:cocs) for(double p:pits)
+                rt=std::max(rt,std::abs(defocus_radius_px_to_coc_mm(coc_mm_to_defocus_radius_px(c,p),p)-c));
+            double r_p1=coc_mm_to_defocus_radius_px(coc_far,1.0);
+            double r_p8=coc_mm_to_defocus_radius_px(coc_far,8.0);
+            br_focus=coc_focus; br_far=coc_far; br_rfar=r_far; br_anchor=r_anchor; br_rt=rt; br_p1=r_p1; br_p8=r_p8;
+            bridge_ok = coc_focus==0.0 && coc_far>0.0 && r_far>0.0
+                && std::abs(r_anchor-3.0)<1e-9 && rt<1e-9 && r_p8<r_p1;
+            std::printf("cocbridge focus=%.2g far_coc=%.4gmm far_r5um=%.2fpx anchor30um/5um=%.2fpx rt=%.1e r1um=%.1f r8um=%.1f bridge_ok=%d\n",
+                br_focus,br_far,br_rfar,br_anchor,br_rt,br_p1,br_p8,(int)bridge_ok);
+        }
+        sensor_ok = sensor_ok && bridge_ok;
+        std::printf("bridge_ok=%d\n",(int)bridge_ok);
         return (worst<.001 && periodic<1e-10 && constant<1e-10 && filtered<1e-10 && filtered_ref<1e-5 && sensor_ok)?0:1;
     }
     if (bench) {
