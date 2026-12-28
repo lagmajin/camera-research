@@ -1978,6 +1978,82 @@ int main(int argc, char** argv) {
         }
         sensor_ok = sensor_ok && bloom_ok;
         std::printf("bloom_ok=%d\n",(int)bloom_ok);
+        // Property-based / randomized invariant fuzz (new verification approach): many small
+        // deterministic-random cases over the optics kernels, checking exact structural
+        // invariants rather than one hand-picked example. Dedicated seed; no production RNG use.
+        bool fuzz_ok=true; double fworst=0.0; long fcases=0;
+        {
+            std::mt19937 frng(20261226u);
+            auto U=[&](double lo,double hi){ std::uniform_real_distribution<double> d(lo,hi); return d(frng); };
+            auto chk=[&](bool cond,double dev){ ++fcases; if(!cond) fuzz_ok=false; fworst=std::max(fworst,dev); };
+            const double PI=std::acos(-1.0);
+            // 1) normalized convolution kernels: constant field exact + interior-delta unit flux
+            for(int it=0; it<40; ++it){
+                const int W=32,HH=32; double rad=U(0.5,3.5), v=U(0.0,10.0), rot=U(0.0,2.0*PI);
+                int mode=it%3; int sides=(it%2?8:0);
+                { std::vector<double> p((size_t)W*HH,v);
+                  if(mode==0) defocus_disk_blur(p,W,HH,rad);
+                  else if(mode==1) defocus_polygon_blur(p,W,HH,rad,6,rot);
+                  else defocus_polygon_blur(p,W,HH,rad,sides,rot);
+                  double md=0.0; for(double x:p) md=std::max(md,std::abs(x-v));
+                  chk(md<1e-8, md); }
+                { std::vector<double> p((size_t)W*HH,0.0); p[(size_t)(HH/2)*W+(W/2)]=1.0;
+                  if(mode==0) defocus_disk_blur(p,W,HH,rad);
+                  else if(mode==1) defocus_polygon_blur(p,W,HH,rad,6,rot);
+                  else defocus_polygon_blur(p,W,HH,rad,sides,rot);
+                  double sum=0.0,mn=1e9; for(double x:p){ sum+=x; mn=std::min(mn,x); }
+                  chk(std::abs(sum-1.0)<1e-5 && mn>=-1e-12, std::abs(sum-1.0)); }
+            }
+            // 2) bloom: intensity-0 identity, below-threshold no-op, interior highlight flux
+            for(int it=0; it<20; ++it){
+                const int W=32,HH=32; double I=U(0.3,1.0), rad=U(1.5,3.0);
+                { std::vector<std::array<double,3>> im((size_t)W*HH);
+                  for(size_t i=0;i<im.size();++i) im[i]={U(0,2),U(0,2),U(0,2)};
+                  auto c0=im; apply_bloom(im,W,HH,U(3,6),0.0,rad);
+                  double md=0.0; for(size_t i=0;i<im.size();++i) for(int c=0;c<3;++c) md=std::max(md,std::abs(im[i][c]-c0[i][c]));
+                  chk(md<1e-12, md); }
+                { std::vector<std::array<double,3>> lo((size_t)W*HH);
+                  for(size_t i=0;i<lo.size();++i) lo[i]={1.0,1.0,1.0};
+                  auto l0=lo; apply_bloom(lo,W,HH,5.0,I,rad);
+                  double md=0.0; for(size_t i=0;i<lo.size();++i) for(int c=0;c<3;++c) md=std::max(md,std::abs(lo[i][c]-l0[i][c]));
+                  chk(md<1e-12, md); }
+                { double V=U(8.0,12.0), T=U(3.0,6.0); if(!(V>T)) V=T+1.0; double II=U(0.3,1.0);
+                  std::vector<std::array<double,3>> hi((size_t)W*HH);
+                  hi[(size_t)16*W+16]={V,V,V};
+                  double before=0.0; for(auto&p:hi) for(int c=0;c<3;++c) before+=p[c];
+                  apply_bloom(hi,W,HH,T,II,2.0);
+                  double after=0.0; bool nn=true; for(auto&p:hi) for(int c=0;c<3;++c){ after+=p[c]; if(p[c]<-1e-9) nn=false; }
+                  double expect=II*3.0*(V-T);
+                  chk(nn && std::abs((after-before)-expect)<1e-5, std::abs((after-before)-expect)); }
+            }
+            // 3) vignetting: odd-grid centre mask=1 (unchanged), non-negative and non-increasing
+            for(int it=0; it<10; ++it){
+                const int W=33,HH=33; double deg=U(10.0,40.0);
+                std::vector<std::array<double,3>> im((size_t)W*HH);
+                for(size_t i=0;i<im.size();++i) im[i]={U(0.1,5),U(0.1,5),U(0.1,5)};
+                auto vin=im; int ci=(HH/2)*W+(W/2); auto ctr=vin[ci];
+                apply_vignetting(im,W,HH,deg);
+                double cd=0.0; for(int c=0;c<3;++c) cd=std::max(cd,std::abs(im[ci][c]-ctr[c]));
+                bool mono=true; for(size_t i=0;i<im.size();++i) for(int c=0;c<3;++c){
+                    if(!std::isfinite(im[i][c]) || im[i][c]<-1e-9 || im[i][c]>vin[i][c]+1e-9) mono=false; }
+                chk(cd<1e-9 && mono, cd);
+            }
+            // 4) distortion: zero coeff early-return identity; small nonzero warp finite/non-negative
+            for(int it=0; it<10; ++it){
+                const int W=33,HH=33;
+                std::vector<std::array<double,3>> im((size_t)W*HH);
+                for(size_t i=0;i<im.size();++i) im[i]={U(0,3),U(0,3),U(0,3)};
+                auto z0=im; apply_distortion(im,W,HH,0.0,0.0,0.0);
+                double id=0.0; for(size_t i=0;i<im.size();++i) for(int c=0;c<3;++c) id=std::max(id,std::abs(im[i][c]-z0[i][c]));
+                chk(id<1e-12, id);
+                apply_distortion(im,W,HH,U(0.0,0.05),U(-0.005,0.005),U(-0.005,0.005));
+                bool fin=true,nn=true; for(auto&p:im) for(int c=0;c<3;++c){ if(!std::isfinite(p[c])) fin=false; if(p[c]<-1e-9) nn=false; }
+                chk(fin&&nn, 0.0);
+            }
+            std::printf("fuzz property cases=%ld worst=%.2g fuzz_ok=%d\n", fcases, fworst, (int)fuzz_ok);
+        }
+        sensor_ok = sensor_ok && fuzz_ok;
+        std::printf("fuzz_ok=%d\n",(int)fuzz_ok);
         return (worst<.001 && periodic<1e-10 && constant<1e-10 && filtered<1e-10 && filtered_ref<1e-5 && sensor_ok)?0:1;
     }
     if (bench) {

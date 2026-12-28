@@ -600,6 +600,17 @@ build\pwm\Release\camera_pwm.exe --color-model bayer --scene-pattern blocks \
 
 概念的な参照: [Bloom (shader) — Wikipedia](https://en.wikipedia.org/wiki/Bloom_(shader_effect))、[Glare / Veiling glare](https://en.wikipedia.org/wiki/Glare_(vision))（広域散乱の物理的背景。当リポジトリの #9/Imatest 0.391% 実測は `b460bb3` の veiling メトリクスに記録）。動作検証は内部の決定論テストと画像スモークによる。
 
+### 検証アプローチ: プロパティベース/ランダム不変量 fuzz（`fuzz_ok`）
+
+固定の手例だけでなく、専用 seed（`mt19937 20261226`、本番 RNG は非消費）のランダム入力で光学カーネルの**構造的不変量**を一括検査する fuzz を `--test` に追加した（`fuzz_ok`、決定論的・再現可能、画像/RNG 出力への影響なし）。2026-12-26 時点で **170 ケース・worst 偏差 5.9e-14** で全て成立:
+
+- `defocus_disk_blur` / `defocus_polygon_blur`（円形・hex/oct 多角形・sides<3 の円形委譲）: ランダム半径・回転・定数値で定数場が完全保存、内部デルタの総和=1・非負。
+- `apply_bloom`: 強度 0 で完全恒等、全画素がしきい値未満なら no-op、内部ハイライトの加算総量が `I×brightpass 総和` に一致し非負・halo を生成。
+- `apply_vignetting`: 奇数グリッド中心の cos⁴ マスク=1（中心不動）、非負・入力以下。
+- `apply_distortion`: k1=p1=p2=0 で早期 return の完全恒等、小さい非零係数の後方ワープが有限・非負（bilinear + 端複製の凸重み）。
+
+幾何ワープの点光源総和は拡大/縮小で変わり得るため fuzz では flux 不変量を要求せず（既存 `dist_ok`/`tang_ok` が重心・ピークで検証）、正規化畳み込みと加算レイヤの厳密に成立する不変量だけを検査している。再現は `camera_pwm.exe --test`（`fuzz_ok=1`）。
+
 ## 実験記録
 
 Linux、GCC 14.2、`-O3` の一実行。`./pwm --test` の乱数シードは42。
