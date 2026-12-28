@@ -930,9 +930,12 @@ static void print_dof_report(){
         if(L.far_inf) std::printf("%.0f,%.0f,%.0f,inf,inf\n",s,L.H,L.DN);
         else std::printf("%.0f,%.0f,%.0f,%.0f,%.0f\n",s,L.H,L.DN,L.DF,L.dof);
     }
-    std::puts("object_u_mm,coc_image_mm_focus_s=5000mm");
-    for(double u : {2000.0,3000.0,5000.0,10000.0,20000.0})
-        std::printf("%.0f,%.5f\n",u,coc_image_mm(f,N,5000.0,u));
+    const double ref_pitch_um=5.0; // image-space defocus-disk radius reference pixel pitch
+    std::printf("object_u_mm,coc_image_mm_focus_s=5000mm,defocus_disk_radius_px_at_pitch_%.0fum\n",ref_pitch_um);
+    for(double u : {2000.0,3000.0,5000.0,10000.0,20000.0}){
+        double coc=coc_image_mm(f,N,5000.0,u);
+        std::printf("%.0f,%.5f,%.2f\n",u,coc,coc_mm_to_defocus_radius_px(coc,ref_pitch_um));
+    }
     DofLimits hyp=dof_limits(24.0,2.8,c,10000.0);
     std::fprintf(stderr,"dof_report note: hyperfocal branch 24mm f/2.8 focus 10m: H=%.0fmm DN=%.0fmm far_inf=%d (s>=H; at s=H exactly DN=H/2, asserted in --test). Geometric CoC is the large-defocus counterpart to the Airy/wave PSF; crossover when CoC diameter ~ 2.44 lambda N. Disk-kernel constant/flux/identity tests run under --test (dof_ok). Research-map addition (OPTICS_RESEARCH.md), no numbered issue; image-space bokeh needs a per-pixel depth buffer (future).\n",
         hyp.H,hyp.DN,(int)hyp.far_inf);
