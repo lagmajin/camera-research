@@ -2196,6 +2196,27 @@ int main(int argc, char** argv) {
         }
         sensor_ok = sensor_ok && lensmath_ok;
         std::printf("lensmath_ok=%d\n",(int)lensmath_ok);
+        // Forward/backward radial warp inverse-consistency (Issue #7): the closed-form forward
+        // radius used by the calibration solver must invert the backward warp equation
+        // ru = rd/(1+k1(rd/R)^2). Sign matches dist_ok/tang_ok: k>0 maps ideal ru to larger rd
+        // (outward), k<0 to smaller rd. Deterministic, no RNG.
+        bool warpinv_ok=true; double wi_err=0.0;
+        {
+            const double R=std::sqrt(32.0*32.0+32.0*32.0);
+            const double ks[4]={0.30,-0.30,0.05,-0.05};
+            const double us[5]={8.0,12.0,16.0,20.0,24.0};
+            for(double k: ks) for(double u: us){
+                double rd=distort_forward_radius(u,k,R);
+                double back=rd/(1.0+k*(rd/R)*(rd/R));
+                wi_err=std::max(wi_err,std::abs(back-u));
+                if(k>0.0) warpinv_ok = warpinv_ok && rd>u;
+                else         warpinv_ok = warpinv_ok && rd<u;
+            }
+            warpinv_ok = warpinv_ok && wi_err<1e-7;
+            std::printf("warpinv forward/backward round-trip worst=%.2g warpinv_ok=%d\n",wi_err,(int)warpinv_ok);
+        }
+        sensor_ok = sensor_ok && warpinv_ok;
+        std::printf("warpinv_ok=%d\n",(int)warpinv_ok);
         return (worst<.001 && periodic<1e-10 && constant<1e-10 && filtered<1e-10 && filtered_ref<1e-5 && sensor_ok)?0:1;
     }
     if (bench) {
