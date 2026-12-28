@@ -627,6 +627,12 @@ k1 を与えて歪み画像を作る前向きシミュレーションと対照�
 
 限界: これは解析的・手動半径の対応づけであり、深度バッファがないため物体距離ごとの自動 bokeh ではない（深度/レンズデータは Issue #1/#7 依存）。幾何 disk は大 defocus 側の近似で、回折/Airy・Zernike 波面 PSF（`--wavefront-report`/`--ee-report`/`--otf-report`）との厳密なクロスオーバーは未検証・主張しない。OPTICS_RESEARCH の DoF/bokeh 統合で番号付き Issue の Refs/クローズはなし。再現は `camera_pwm.exe --test`（`bridge_ok=1`）。
 
+### 波長/分光スケーリング検証（`spectral_ok`）
+
+既存の波動光学ヘルパを繋ぎ、チャネル波長と回折の分光則を決定論的に固定する検証を `--test` に追加した（新規レポート旗・画像/RNG 変更はなし、`Refs #2`）。`bayer_lambda_nm` の波長は **R=630 / G=550 / B=470 nm** で R>G>B。Airy 直径 `2.44λN` は長波長・大 F 値で増え（f/2.8 で R=4.30µm > B=3.21µm）、インコヒーレント遮断周波数 `1/(λN)` は長波長・大 F 値で下がる（f/2.8 で fc R=567 < B=760 cy/mm）。Airy コアのガウシアン σ は f/2.8=0.678µm → f/8=1.936µm、`σ_px=σ_um/pitch` の往復変換誤差は 0。
+
+横（倍率）色収差は `apply_chromatic_aberration` で別途モデル化済み。**縦色収差**（波長ごとの焦点ずれ/defocus）と、この分光 PSF の画像 RGB への波長別畳み込み統合は未実装（Zernike defocus コアは `wavefront_psf` にあるが画像経路とは未接続）。本単位は検証・資料化のみで、新しい光学効果や外部データは追加しない。再現は `camera_pwm.exe --test`（`spectral_ok=1`）。
+
 ## 実験記録
 
 Linux、GCC 14.2、`-O3` の一実行。`./pwm --test` の乱数シードは42。

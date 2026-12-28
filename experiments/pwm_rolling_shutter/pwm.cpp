@@ -2138,6 +2138,32 @@ int main(int argc, char** argv) {
         }
         sensor_ok = sensor_ok && bridge_ok;
         std::printf("bridge_ok=%d\n",(int)bridge_ok);
+        // Spectral/wavelength wave-optics scaling (spectral approach): channel wavelengths order
+        // R>G>B; Airy diameter 2.44 lambda N grows with lambda and f-number; incoherent cutoff
+        // 1/(lambda N) falls with lambda and f-number; Gaussian Airy-core sigma_px=sigma_um/pitch.
+        // Lateral CA is modelled separately; longitudinal (wavelength-dependent focus) is not.
+        bool spectral_ok=true; double sp_lR=0,sp_lG=0,sp_lB=0,sp_conv=0;
+        {
+            double lR=bayer_lambda_nm(0), lG=bayer_lambda_nm(1), lB=bayer_lambda_nm(2);
+            sp_lR=lR; sp_lG=lG; sp_lB=lB;
+            auto airy_um=[](double lam_nm,double N){ return 2.44*(lam_nm*1e-3)*N; };
+            bool lam_order = (lR>lG && lG>lB);
+            double DR=airy_um(lR,2.8), DB=airy_um(lB,2.8);
+            double fcR=diffraction_cutoff_cycles_mm(lR,2.8), fcB=diffraction_cutoff_cycles_mm(lB,2.8);
+            bool wave_order = (DR>DB) && (fcB>fcR); // red: larger spot, lower cy/mm cutoff than blue
+            double D_N28=airy_um(550,2.8), D_N8=airy_um(550,8.0);
+            double fc_N28=diffraction_cutoff_cycles_mm(550,2.8), fc_N8=diffraction_cutoff_cycles_mm(550,8.0);
+            double sig_N28=diffraction_sigma_um(550,2.8), sig_N8=diffraction_sigma_um(550,8.0);
+            bool n_scale = (D_N8>D_N28) && (fc_N28>fc_N8) && (sig_N8>sig_N28) && sig_N28>0.0;
+            double pitch=2.0; // um
+            double sig_px=diffraction_sigma_um(550,2.8)/pitch;
+            sp_conv=std::abs(sig_px*pitch - sig_N28);
+            spectral_ok = lam_order && wave_order && n_scale && sp_conv<1e-9;
+            std::printf("spectral lam R=%.0f G=%.0f B=%.0f nm AiryD R=%.2f B=%.2f um fc R=%.0f B=%.0f cy/mm sig N2.8=%.3f N8=%.3f um conv=%.1e spectral_ok=%d\n",
+                lR,lG,lB,DR,DB,fcR,fcB,sig_N28,sig_N8,sp_conv,(int)spectral_ok);
+        }
+        sensor_ok = sensor_ok && spectral_ok;
+        std::printf("spectral_ok=%d\n",(int)spectral_ok);
         return (worst<.001 && periodic<1e-10 && constant<1e-10 && filtered<1e-10 && filtered_ref<1e-5 && sensor_ok)?0:1;
     }
     if (bench) {
