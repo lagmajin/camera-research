@@ -2443,6 +2443,43 @@ int main(int argc, char** argv) {
         }
         sensor_ok = sensor_ok && lin2_ok;
         std::printf("lin2_ok=%d\n",(int)lin2_ok);
+        // Follow-up to the ill-conditioned ridge PSF readout: identify the unknown FIR blur kernel
+        // by per-tap zero-mean cross-correlation (white-input Wiener-Hopf / correlation system ID),
+        // no matrix inverse. Interior white-noise patches make taps near-independent, conditioning
+        // the sparse 13-tap disk recovery that raw mean-offset ridge could not. Deterministic, no RNG.
+        bool sysid_ok=true; double sid_err=0.0; int sid_n=0,sid_taps=0;
+        {
+            const int W=48,HH=48,R=2,K=25;
+            auto make_img=[&](unsigned seed){ std::mt19937 g(seed); std::uniform_real_distribution<double> d(0.0,1.0);
+                std::vector<double> im((size_t)W*HH); for(double&x:im) x=d(g); return im; };
+            std::vector<double> A=make_img(303), tA=A;
+            defocus_disk_blur(tA,W,HH,(double)R);
+            int y0=R,y1=HH-1-R,x0=R,x1=W-1-R;
+            double sp[25]={}, sp2[25]={}, spy[25]={}, sy=0.0; long n=0; double patch[25];
+            for(int yy=y0;yy<=y1;++yy) for(int xx=x0;xx<=x1;++xx){
+                int kk=0; for(int dy=-R;dy<=R;++dy) for(int dx=-R;dx<=R;++dx) patch[kk++]=A[(size_t)(yy+dy)*W+(xx+dx)];
+                double y=tA[(size_t)yy*W+xx]; sy+=y; ++n;
+                for(int k=0;k<K;++k){ double p=patch[k]; sp[k]+=p; sp2[k]+=p*p; spy[k]+=p*y; }
+            }
+            double my=sy/(double)n;
+            const int KW=2*R+1; // 5x5 neighborhood grid stride (flattened patch has K=KW*KW)
+            for(int k=0;k<K;++k){
+                int row=k/KW, col=k%KW, dy=row-R, dx=col-R;
+                bool in=(dx*dx+dy*dy <= R*R+1e-9); if(in) ++sid_taps;
+                double mk=sp[k]/(double)n;
+                double var=sp2[k]-(double)n*mk*mk;   // sum (p-mean_k)^2
+                double cov=spy[k]-(double)n*mk*my;   // sum (p-mean_k)(y-mean_y)
+                double h = var>1e-9 ? cov/var : 0.0; // white-input per-tap FIR / correlation estimate
+                double expect = in ? 1.0/13.0 : 0.0; // defocus_disk_blur normalizes its 13 in-disk taps
+                sid_err=std::max(sid_err, std::abs(h-expect));
+            }
+            sid_n=(int)n;
+            sysid_ok = std::isfinite(sid_err) && sid_err<0.05 && sid_taps==13;
+            std::printf("sysid xcorr FIR kernel n=%d taps=%d maxErr=%.2e sysid_ok=%d\n",
+                sid_n,sid_taps,sid_err,(int)sysid_ok);
+        }
+        sensor_ok = sensor_ok && sysid_ok;
+        std::printf("sysid_ok=%d\n",(int)sysid_ok);
         return (worst<.001 && periodic<1e-10 && constant<1e-10 && filtered<1e-10 && filtered_ref<1e-5 && sensor_ok)?0:1;
     }
     if (bench) {
