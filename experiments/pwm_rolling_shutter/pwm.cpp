@@ -915,6 +915,25 @@ void apply_defocus_disk(std::vector<std::array<double,3>>& rgb, int w, int h, do
         for(size_t i=0;i<rgb.size();++i) rgb[i][c]=plane[i];
     }
 }
+// Highlight bloom / lens-sensor glow (OPTICS_RESEARCH Glint/Glow/Bloom cluster). Soft-threshold
+// bright-pass, wide normalized disk glow, additive composite. This is an intentional visual
+// scattering approximation and is NOT energy conserving (the composite adds glow); the disk blur
+// itself preserves the bright-pass sum. threshold/intensity share the linear optical-buffer units.
+void apply_bloom(std::vector<std::array<double,3>>& rgb,int w,int h,
+                 double threshold,double intensity,double glow_radius_px){
+    if(intensity<=0.0 || rgb.empty()) return;
+    for(int c=0;c<3;++c){
+        std::vector<double> bp(rgb.size(),0.0);
+        double sum=0.0;
+        for(size_t i=0;i<rgb.size();++i){
+            double e=rgb[i][c]-threshold;
+            if(e>0.0){ bp[i]=e; sum+=e; }
+        }
+        if(sum<=0.0) continue; // no highlight above threshold in this channel
+        defocus_disk_blur(bp,w,h,glow_radius_px); // normalized wide glow, edge replicate
+        for(size_t i=0;i<rgb.size();++i) rgb[i][c]+=intensity*bp[i];
+    }
+}
 // ---- Encircled energy / PSF tail metric (Issue #2 resolution, Issue #3 PSF validation) ----
 // Radial cumulative energy of the monochromatic Airy PSF from an FFT circular pupil. The Airy
 // pattern carries ~0.838 of total energy inside the first dark ring (J1 zero x=3.8317); EE is
@@ -1241,6 +1260,7 @@ int main(int argc, char** argv) {
     double tangent_p1=0.0, tangent_p2=0.0; // Brown-Conrady decentering/tangential coefficients (Issue #7), 0=off
     double defocus_radius_px=0.0; // uniform geometric defocus (pillbox bokeh disk) radius in px, 0=off; no depth -> not real DoF
     int bokeh_blades=0; double bokeh_rotation_deg=0.0; // aperture polygon blades for geometric bokeh (0/<3 = circular), orientation in degrees
+    double bloom_intensity=0.0, bloom_threshold_frac=0.8, bloom_glow_px=6.0; // highlight bloom/glow additive layer; intensity 0=off, threshold as fraction of full-well e
     bool diffraction_report=false; // Issue #2: FFT circular-aperture Airy diffraction report
     bool spike_report=false; // Issue #2: polygonal aperture diffraction spikes / Starburst report
     bool glare_report=false; // Issue #9: veiling-glare wide-component + black-target metric report
@@ -1290,7 +1310,7 @@ int main(int argc, char** argv) {
             else throw std::runtime_error("--psf must be none, diffract or gaussian");
             continue;
         }
-        if (!std::strcmp(argv[i],"--f-number") || !std::strcmp(argv[i],"--pixel-pitch-um") || !std::strcmp(argv[i],"--psf-sigma-px") || !std::strcmp(argv[i],"--ca") || !std::strcmp(argv[i],"--vignetting") || !std::strcmp(argv[i],"--distortion") || !std::strcmp(argv[i],"--tangent-p1") || !std::strcmp(argv[i],"--tangent-p2") || !std::strcmp(argv[i],"--defocus-blur") || !std::strcmp(argv[i],"--bokeh-blades") || !std::strcmp(argv[i],"--bokeh-rotation")) {
+        if (!std::strcmp(argv[i],"--f-number") || !std::strcmp(argv[i],"--pixel-pitch-um") || !std::strcmp(argv[i],"--psf-sigma-px") || !std::strcmp(argv[i],"--ca") || !std::strcmp(argv[i],"--vignetting") || !std::strcmp(argv[i],"--distortion") || !std::strcmp(argv[i],"--tangent-p1") || !std::strcmp(argv[i],"--tangent-p2") || !std::strcmp(argv[i],"--defocus-blur") || !std::strcmp(argv[i],"--bokeh-blades") || !std::strcmp(argv[i],"--bokeh-rotation") || !std::strcmp(argv[i],"--bloom") || !std::strcmp(argv[i],"--bloom-threshold") || !std::strcmp(argv[i],"--bloom-glow")) {
             const char* flag=argv[i];
             if (i+1>=argc) throw std::runtime_error("missing optics value");
             double v=std::atof(argv[++i]);
@@ -1304,6 +1324,9 @@ int main(int argc, char** argv) {
             else if (!std::strcmp(flag,"--defocus-blur")) defocus_radius_px=v;
             else if (!std::strcmp(flag,"--bokeh-blades")) bokeh_blades=(int)v;
             else if (!std::strcmp(flag,"--bokeh-rotation")) bokeh_rotation_deg=v;
+            else if (!std::strcmp(flag,"--bloom")) bloom_intensity=v;
+            else if (!std::strcmp(flag,"--bloom-threshold")) bloom_threshold_frac=v;
+            else if (!std::strcmp(flag,"--bloom-glow")) bloom_glow_px=v;
             else psf_sigma_px=v;
             continue;
         }
@@ -1929,6 +1952,32 @@ int main(int argc, char** argv) {
         }
         sensor_ok = sensor_ok && bokeh_ok;
         std::printf("bokeh_ok=%d\n",(int)bokeh_ok);
+        // Highlight bloom/glow (OPTICS_RESEARCH): intensity 0 is identity, below-threshold is a
+        // no-op, and an interior highlight spreads a halo while adding intensity*brightpass sum.
+        bool bloom_ok=true; double b_id=0,b_below=0,b_neigh=-1,b_added=0;
+        {
+            const int W=32,HH=32;
+            std::vector<std::array<double,3>> im((size_t)W*HH);
+            im[(size_t)16*W+16]={10.0,10.0,10.0};
+            auto im0=im; apply_bloom(im,W,HH,5.0,0.0,2.0);
+            for(size_t i=0;i<im.size();++i) for(int c=0;c<3;++c) b_id=std::max(b_id,std::abs(im[i][c]-im0[i][c]));
+            std::vector<std::array<double,3>> lo((size_t)W*HH);
+            for(size_t i=0;i<lo.size();++i) lo[i]={1.0,1.0,1.0};
+            auto lo0=lo; apply_bloom(lo,W,HH,5.0,1.0,2.0);
+            for(size_t i=0;i<lo.size();++i) for(int c=0;c<3;++c) b_below=std::max(b_below,std::abs(lo[i][c]-lo0[i][c]));
+            std::vector<std::array<double,3>> hi((size_t)W*HH);
+            hi[(size_t)16*W+16]={10.0,10.0,10.0};
+            double before=0.0; for(auto& p:hi) for(int c=0;c<3;++c) before+=p[c];
+            apply_bloom(hi,W,HH,5.0,0.7,2.0);
+            double after=0.0; for(auto& p:hi) for(int c=0;c<3;++c) after+=p[c];
+            b_neigh=hi[(size_t)15*W+16][0];
+            b_added=after-before; // brightpass 5/ch *3 ch =15; disk blur preserves sum; *0.7 =10.5
+            bloom_ok = b_id<1e-12 && b_below<1e-12 && b_neigh>0.0 && std::abs(b_added-10.5)<1e-6;
+            std::printf("bloom id=%.1e below=%.1e neigh=%.4f added=%.4f (expect 10.5) bloom_ok=%d\n",
+                b_id,b_below,b_neigh,b_added,(int)bloom_ok);
+        }
+        sensor_ok = sensor_ok && bloom_ok;
+        std::printf("bloom_ok=%d\n",(int)bloom_ok);
         return (worst<.001 && periodic<1e-10 && constant<1e-10 && filtered<1e-10 && filtered_ref<1e-5 && sensor_ok)?0:1;
     }
     if (bench) {
@@ -2233,6 +2282,12 @@ int main(int argc, char** argv) {
         // optical buffer; composed as an independent first-order lens-transfer layer. Off by default.
         if (distortion_k1!=0.0 || tangent_p1!=0.0 || tangent_p2!=0.0)
             apply_distortion(opt,width,h,distortion_k1,tangent_p1,tangent_p2);
+        // Highlight bloom / lens-sensor glow on the same pre-CFA linear buffer, after the
+        // geometric lens transfers and before row PWM/CFA. Additive visual approximation; off.
+        if (bloom_intensity>0.0) {
+            double bloom_thr_e = bloom_threshold_frac*full_well;
+            apply_bloom(opt,width,h,bloom_thr_e,bloom_intensity,bloom_glow_px);
+        }
         // Pass 2: apply the row's rolling-shutter/PWM exposure average m(y) to the blurred
         // optics, then CFA sample + per-pixel sensor (PRNU/dark/DSNU, shot+read, quantise). The
         // single apply_charge rng call per pixel stays in raster order; with psf=none blurred Q

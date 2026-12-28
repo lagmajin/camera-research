@@ -580,6 +580,26 @@ build\pwm\Release\camera_pwm.exe --ee-report  # EE vs 半径表と Airy 0.838 �
 
 Sources: [Airy disk / encircled energy — Wikipedia](https://en.wikipedia.org/wiki/Airy_disk)（第1暗環と包囲エネルギー `1−J0²−J1²`、J1(3.8317)=0 で ~0.838）、[Optical transfer function — Wikipedia](https://en.wikipedia.org/wiki/Optical_transfer_function)。
 
+### ハイライト bloom / glow 画像レイヤー（OPTICS_RESEARCH Glint/Glow/Bloom 群）
+
+明部だけを抜き出す bright-pass（輝度しきい値 = full-well 電子数に対する割合、既定 0.8）を広い円形 defocus カーネル（`defocus_disk_blur`、既定 6px）で拡散し、強度 `I` で元画像に加算する pre-CFA 光学レイヤーを追加した（`apply_bloom`、`--bloom <I>`（0=off）/`--bloom-threshold <frac>`/`--bloom-glow <px>`、既定オフ・既存出力/RNG 不変）。幾何レンズ伝達（PSF/CA/vignetting/distortion/defocus）の後・行 PWM/CFA の前に適用する。
+
+これはレンズ/センサのハイライト拡散・グローの**視覚的な研究 proxy** で、加算合成のため意図的にエネルギーを加える非保存近似である（広域 veiling-glare のフレーム平均ミキシング `b460bb3` とは別物）。defocus disk ブラー自体は bright-pass 総和を保存する。個別ゴースト/フレア・Fresnel/コーティング（Issue #9）や実センサの bloom 機構とは異なり、深度やレンズ処方データも要さない。
+
+`--test` の `bloom_ok` は決定論的（RNG なし）に検査: 強度 0 で完全恒等、全画素がしきい値未満なら no-op、内部ハイライト（10,10,10・しきい値 5）で近傍に halo が出て（neigh=0.2692>0）加算総量が `I×brightpass 総和`（0.7×(5×3ch)=10.5）に一致（added=10.5000）。bayer 128² スモーク（`--bloom 0.5 --bloom-threshold 0.05 --bloom-glow 3` mean_dn=467.755、飽和 0%、exit 0）も通過。OPTICS_RESEARCH 研究マップ由来の追加で番号付き Issue の Refs/クローズはなし。
+
+再現:
+
+```sh
+cmake --build build/pwm --config Release
+build\pwm\Release\camera_pwm.exe --test   # bloom_ok=1 を含む全 *_ok=1、終了コード 0
+build\pwm\Release\camera_pwm.exe --color-model bayer --scene-pattern blocks \
+  --width 128 --height 128 --rows 128 --bloom 0.5 --bloom-threshold 0.05 --bloom-glow 3 \
+  --image bloom.pgm
+```
+
+概念的な参照: [Bloom (shader) — Wikipedia](https://en.wikipedia.org/wiki/Bloom_(shader_effect))、[Glare / Veiling glare](https://en.wikipedia.org/wiki/Glare_(vision))（広域散乱の物理的背景。当リポジトリの #9/Imatest 0.391% 実測は `b460bb3` の veiling メトリクスに記録）。動作検証は内部の決定論テストと画像スモークによる。
+
 ## 実験記録
 
 Linux、GCC 14.2、`-O3` の一実行。`./pwm --test` の乱数シードは42。
