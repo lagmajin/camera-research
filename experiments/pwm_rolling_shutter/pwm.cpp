@@ -2247,6 +2247,83 @@ int main(int argc, char** argv) {
         }
         sensor_ok = sensor_ok && aee_ok;
         std::printf("aee_ok=%d\n",(int)aee_ok);
+        // ===== Full-compute vs neural-surrogate comparison (OPTICS_RESEARCH experiment) =====
+        // Phase 1: distill the production cos^4 vignetting effect into a from-scratch random-feature
+        // (ELM) neural surrogate -- no external ML framework, dataset or GPU. Teacher labels are the
+        // REAL apply_vignetting output on a constant image (input 1 -> multiplicative gain), so the
+        // full-compute oracle is exactly the image-pipeline effect. Accuracy/params and
+        // machine-dependent timing are measured; speed is NOT asserted (a cheap analytic op may be as
+        // fast as this tiny net; surrogates target expensive effects: FFT PSF/bokeh/glare/Monte-Carlo).
+        bool neural_ok=true; double nv_tr=0,nv_te=0,nv_base=0,nv_fullms=0,nv_neuralms=0; int nv_P=0,nv_H=0;
+        {
+            const int TW=64,TH=64,DEG=30,H=48,STR=512,STE=1500,K=10,IMG=128;
+            std::vector<std::array<double,3>> teacher((size_t)TW*TH);
+            for(auto&p:teacher) p={1.0,1.0,1.0};
+            apply_vignetting(teacher,TW,TH,(double)DEG);
+            std::vector<double> g((size_t)TW*TH);
+            for(size_t i=0;i<g.size();++i) g[i]=teacher[i][0];
+            std::mt19937 nrng(20261227u);
+            std::vector<int> idx(TW*TH); for(int i=0;i<TW*TH;++i) idx[i]=i;
+            std::shuffle(idx.begin(),idx.end(),nrng);
+            auto Xof=[&](int p){ int x=p%TW; return 2.0*(x-(TW-1)*0.5)/((TW-1)*0.5); };
+            auto Yof=[&](int p){ int y=p/TW; return 2.0*(y-(TH-1)*0.5)/((TH-1)*0.5); };
+            std::uniform_real_distribution<double> U(-1.5,1.5), Ub(-1.0,1.0);
+            std::vector<double> ax(H),ay(H),bb(H);
+            for(int j=0;j<H;++j){ ax[j]=U(nrng); ay[j]=U(nrng); bb[j]=Ub(nrng); }
+            const int P=H+1; nv_P=P; nv_H=H;
+            auto feat=[&](double X,double Y,double* phi){
+                for(int j=0;j<H;++j) phi[j]=std::tanh(ax[j]*X+ay[j]*Y+bb[j]);
+                phi[H]=1.0; // fixed readout-bias feature
+            };
+            std::vector<double> Phi((size_t)STR*P), y(STR);
+            for(int t=0;t<STR;++t){ int p=idx[t]; feat(Xof(p),Yof(p),&Phi[(size_t)t*P]); y[t]=g[p]; }
+            std::vector<double> G((size_t)P*P,0.0), rhs(P,0.0);
+            for(int t=0;t<STR;++t){ const double* ph=&Phi[(size_t)t*P]; double yt=y[t];
+                for(int i=0;i<P;++i){ rhs[i]+=ph[i]*yt; for(int j=0;j<P;++j) G[(size_t)i*P+j]+=ph[i]*ph[j]; } }
+            for(int i=0;i<P;++i) G[(size_t)i*P+i]+=1e-3; // ridge
+            std::vector<double> M((size_t)P*(P+1),0.0);
+            for(int i=0;i<P;++i){ for(int j=0;j<P;++j) M[(size_t)i*(P+1)+j]=G[(size_t)i*P+j]; M[(size_t)i*(P+1)+P]=rhs[i]; }
+            for(int col=0;col<P && neural_ok;++col){
+                int piv=col; for(int r=col+1;r<P;++r) if(std::abs(M[(size_t)r*(P+1)+col])>std::abs(M[(size_t)piv*(P+1)+col])) piv=r;
+                for(int j=col;j<=P;++j) std::swap(M[(size_t)col*(P+1)+j],M[(size_t)piv*(P+1)+j]);
+                double d=M[(size_t)col*(P+1)+col]; if(std::abs(d)<1e-15){ neural_ok=false; break; }
+                for(int r=col+1;r<P;++r){ double f=M[(size_t)r*(P+1)+col]/d; for(int j=col;j<=P;++j) M[(size_t)r*(P+1)+j]-=f*M[(size_t)col*(P+1)+j]; }
+            }
+            std::vector<double> W(P,0.0);
+            if(neural_ok){ for(int i=P-1;i>=0;--i){ double s=M[(size_t)i*(P+1)+P]; for(int j=i+1;j<P;++j) s-=M[(size_t)i*(P+1)+j]*W[j]; W[i]=s/M[(size_t)i*(P+1)+i]; } }
+            double ymean=0; for(int t=0;t<STR;++t) ymean+=y[t]; ymean/=STR;
+            double se0=0,setr=0;
+            for(int t=0;t<STR;++t){ const double* ph=&Phi[(size_t)t*P]; double pr=0; for(int j=0;j<P;++j) pr+=ph[j]*W[j];
+                double e0=y[t]-ymean, e=y[t]-pr; se0+=e0*e0; setr+=e*e; }
+            double tr0=std::sqrt(se0/STR); nv_tr=std::sqrt(setr/STR);
+            double ste=0,sb=0; int nte=0; double phi[80];
+            for(int t=STR;t<STR+STE && t<TW*TH;++t){ int p=idx[t]; feat(Xof(p),Yof(p),phi);
+                double pr=0; for(int j=0;j<P;++j) pr+=phi[j]*W[j];
+                double e=g[p]-pr, eb=g[p]-ymean; ste+=e*e; sb+=eb*eb; ++nte; }
+            double te=std::sqrt(ste/std::max(nte,1)); double base=std::sqrt(sb/std::max(nte,1));
+            nv_te=te; nv_base=base;
+            // machine-dependent throughput (NOT a pass/fail speed claim)
+            std::vector<std::array<double,3>> base_img((size_t)IMG*IMG);
+            for(auto&p:base_img) p={1.0,1.0,1.0};
+            std::vector<std::array<double,3>> work;
+            auto t0=std::chrono::steady_clock::now();
+            for(int it=0;it<K;++it){ work=base_img; apply_vignetting(work,IMG,IMG,(double)DEG); }
+            auto t1=std::chrono::steady_clock::now();
+            volatile double sink=0.0;
+            auto t2=std::chrono::steady_clock::now();
+            for(int it=0;it<K;++it){ for(int yy=0;yy<IMG;++yy) for(int xx=0;xx<IMG;++xx){
+                double X=2.0*(xx-(IMG-1)*0.5)/((IMG-1)*0.5), Y=2.0*(yy-(IMG-1)*0.5)/((IMG-1)*0.5);
+                feat(X,Y,phi); double pr=0; for(int j=0;j<P;++j) pr+=phi[j]*W[j]; sink+=pr; } }
+            auto t3=std::chrono::steady_clock::now();
+            nv_fullms=std::chrono::duration<double,std::milli>(t1-t0).count()/K;
+            nv_neuralms=std::chrono::duration<double,std::milli>(t3-t2).count()/K;
+            bool learned = nv_tr<0.8*tr0 && te<0.05 && te<0.9*base && std::isfinite(te) && std::isfinite(nv_fullms);
+            neural_ok = neural_ok && learned;
+            std::printf("neural vig ELM 2->%d->1 readout_W=%d trainRMSE=%.4f testRMSE=%.4f meanBase=%.4f full=%.3fms neural=%.3fms sink=%.1f neural_ok=%d\n",
+                H,P,nv_tr,te,base,nv_fullms,nv_neuralms,(double)sink,(int)neural_ok);
+        }
+        sensor_ok = sensor_ok && neural_ok;
+        std::printf("neural_ok=%d\n",(int)neural_ok);
         return (worst<.001 && periodic<1e-10 && constant<1e-10 && filtered<1e-10 && filtered_ref<1e-5 && sensor_ok)?0:1;
     }
     if (bench) {
