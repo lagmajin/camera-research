@@ -973,6 +973,20 @@ void apply_bloom(std::vector<std::array<double,3>>& rgb,int w,int h,
         for(size_t i=0;i<rgb.size();++i) rgb[i][c]+=intensity*bp[i];
     }
 }
+// Integer-order Bessel J_n via its convergent power series (special-function helper for the
+// analytic Airy encircled-energy identity). Accurate for the moderate argument used here.
+static double bessel_Jn_int(int n,double x){
+    double ax2=x*0.5;
+    double fact=1.0; for(int i=2;i<=n;++i) fact*=i;
+    double term=std::pow(ax2,(double)n)/fact; // (x/2)^n / n!
+    double sum=term;
+    for(int m=1;m<200;++m){
+        term *= -(ax2*ax2)/((double)m*(double)(m+n)); // series term ratio t_m/t_{m-1}
+        sum += term;
+        if(std::abs(term)<1e-15*std::abs(sum)) break;
+    }
+    return sum;
+}
 // ---- Encircled energy / PSF tail metric (Issue #2 resolution, Issue #3 PSF validation) ----
 // Radial cumulative energy of the monochromatic Airy PSF from an FFT circular pupil. The Airy
 // pattern carries ~0.838 of total energy inside the first dark ring (J1 zero x=3.8317); EE is
@@ -2217,6 +2231,22 @@ int main(int argc, char** argv) {
         }
         sensor_ok = sensor_ok && warpinv_ok;
         std::printf("warpinv_ok=%d\n",(int)warpinv_ok);
+        // Analytic Airy encircled-energy identity 1-J0^2-J1^2 at the first J1 zero, independently
+        // cross-checked against the empirical FFT EE (run_ee_demo). Special-function validation.
+        bool aee_ok=true; double aee_j1=0,aee_an=0,aee_emp=0,aee_diff=0;
+        {
+            const double x0=3.8317059702; // first positive zero of J1
+            double J0=bessel_Jn_int(0,x0), J1=bessel_Jn_int(1,x0);
+            double EEan=1.0-J0*J0-J1*J1;
+            EeResult e=run_ee_demo();
+            aee_j1=J1; aee_an=EEan; aee_emp=e.ee_ring; aee_diff=std::abs(EEan-e.ee_ring);
+            aee_ok = std::abs(J1)<1e-5 && std::abs(J0+0.402759)<1e-3 && EEan>0.83 && EEan<0.85
+                     && aee_diff<0.02 && e.ok;
+            std::printf("airyee J0=%.4f J1=%.1e EE_an=%.4f EE_fft=%.4f diff=%.4f aee_ok=%d\n",
+                J0,J1,EEan,e.ee_ring,aee_diff,(int)aee_ok);
+        }
+        sensor_ok = sensor_ok && aee_ok;
+        std::printf("aee_ok=%d\n",(int)aee_ok);
         return (worst<.001 && periodic<1e-10 && constant<1e-10 && filtered<1e-10 && filtered_ref<1e-5 && sensor_ok)?0:1;
     }
     if (bench) {

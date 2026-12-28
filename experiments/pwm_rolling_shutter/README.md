@@ -633,6 +633,10 @@ k1 を与えて歪み画像を作る前向きシミュレーションと対照�
 
 横（倍率）色収差は `apply_chromatic_aberration` で別途モデル化済み。**縦色収差**（波長ごとの焦点ずれ/defocus）と、この分光 PSF の画像 RGB への波長別畳み込み統合は未実装（Zernike defocus コアは `wavefront_psf` にあるが画像経路とは未接続）。本単位は検証・資料化のみで、新しい光学効果や外部データは追加しない。再現は `camera_pwm.exe --test`（`spectral_ok=1`）。
 
+### Airy 包囲エネルギー解析解クロスチェック（`aee_ok`）
+
+FFT 実測の包囲エネルギー（`--ee-report`、第1暗環で ~0.839）を独立に検証するため、Bessel J0/J1 の収束級数（`bessel_Jn_int`）で Airy EE の閉形式 `1−J0²−J1²` を第1 J1 零点 x=3.83170597 に対して計算した。J1≈3e-12、J0=−0.4028、EE 解析値 **0.8378**、FFT 実測 0.8388 と diff **0.001** で一致し `aee_ok=1`。特殊関数の新規数値法による EE の解析的裏取りで、RNG/画像出力への影響はない。再現は `camera_pwm.exe --test`（`aee_ok=1`）。
+
 ## 実験記録
 
 Linux、GCC 14.2、`-O3` の一実行。`./pwm --test` の乱数シードは42。
