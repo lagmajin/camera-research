@@ -847,6 +847,43 @@ static void defocus_disk_blur(std::vector<double>& plane,int w,int h,double radi
     }
     plane.swap(out);
 }
+// Aperture-shaped (polygonal bokeh) geometric defocus kernel, edge replicate. sides<3 delegates
+// to the circular pillbox. The N-gon is the spatial aperture mask: apothem a=R cos(pi/N), and a
+// kernel offset at polar (r,th) is inside when r <= a/cos(delta) to its nearest edge normal -- the
+// same edge-normal containment as the FFT polygon pupil, in kernel-offset space. rotation radians.
+static void defocus_polygon_blur(std::vector<double>& plane,int w,int h,double radius_px,int sides,double rotation){
+    if(radius_px<=0.0 || plane.size()!=(size_t)w*h) return;
+    if(sides<3){ defocus_disk_blur(plane,w,h,radius_px); return; }
+    const double PI=std::acos(-1.0);
+    int R=(int)std::ceil(radius_px);
+    double apothem=radius_px*std::cos(PI/(double)sides);
+    double sector=2.0*PI/(double)sides;
+    std::vector<double> out(plane.size(),0.0);
+    auto cl=[&](int v,int m){ return std::min(std::max(v,0),m-1); };
+    for(int y=0;y<h;++y) for(int x=0;x<w;++x){
+        double acc=0.0; long long cnt=0;
+        for(int dy=-R;dy<=R;++dy) for(int dx=-R;dx<=R;++dx){
+            double r=std::sqrt((double)dx*dx+(double)dy*dy);
+            bool inside;
+            if(r<1e-9) inside=true;
+            else {
+                double th=std::atan2((double)dy,(double)dx); if(th<0.0) th+=2.0*PI;
+                double kd=std::round((th-rotation)/sector);
+                double alpha=rotation+kd*sector;
+                double delta=th-alpha;
+                while(delta> PI) delta-=2.0*PI;
+                while(delta<-PI) delta+=2.0*PI;
+                double c=std::cos(delta);
+                inside = (c>0.0 && r<=apothem/c);
+            }
+            if(!inside) continue;
+            int sy=cl(y+dy,h), sx=cl(x+dx,w);
+            acc+=plane[(size_t)sy*w+sx]; ++cnt;
+        }
+        out[(size_t)y*w+x]= cnt? acc/(double)cnt : plane[(size_t)y*w+x];
+    }
+    plane.swap(out);
+}
 static void print_dof_report(){
     const double f=50.0,N=2.8,c=0.03;
     std::puts("dof report (geometric thin-lens, OPTICS_RESEARCH bokeh/DoF cluster; no depth buffer -> analytic only, no image bokeh render)");
@@ -864,14 +901,17 @@ static void print_dof_report(){
     std::fprintf(stderr,"dof_report note: hyperfocal branch 24mm f/2.8 focus 10m: H=%.0fmm DN=%.0fmm far_inf=%d (s>=H; at s=H exactly DN=H/2, asserted in --test). Geometric CoC is the large-defocus counterpart to the Airy/wave PSF; crossover when CoC diameter ~ 2.44 lambda N. Disk-kernel constant/flux/identity tests run under --test (dof_ok). Research-map addition (OPTICS_RESEARCH.md), no numbered issue; image-space bokeh needs a per-pixel depth buffer (future).\n",
         hyp.H,hyp.DN,(int)hyp.far_inf);
 }
-// RGB wrapper for the uniform geometric defocus (pillbox disk) on the pre-CFA optical buffer.
+// RGB wrapper for the uniform geometric defocus on the pre-CFA optical buffer. sides>=3 uses an
+// aperture-shaped polygonal bokeh kernel (rotation_rad); sides<3 the circular pillbox disk.
 // Uniform blur only: without a per-pixel depth map this is NOT depth-dependent DoF/bokeh.
-void apply_defocus_disk(std::vector<std::array<double,3>>& rgb, int w, int h, double radius_px) {
+void apply_defocus_disk(std::vector<std::array<double,3>>& rgb, int w, int h, double radius_px,
+                        int sides=0, double rotation_rad=0.0) {
     if(radius_px<=0.0 || rgb.empty()) return;
     for(int c=0;c<3;++c){
         std::vector<double> plane(rgb.size());
         for(size_t i=0;i<rgb.size();++i) plane[i]=rgb[i][c];
-        defocus_disk_blur(plane,w,h,radius_px);
+        if(sides>=3) defocus_polygon_blur(plane,w,h,radius_px,sides,rotation_rad);
+        else         defocus_disk_blur(plane,w,h,radius_px);
         for(size_t i=0;i<rgb.size();++i) rgb[i][c]=plane[i];
     }
 }
@@ -1200,6 +1240,7 @@ int main(int argc, char** argv) {
     double distortion_k1=0.0; // radial geometric lens distortion (Brown-Conrady-style), 0=off
     double tangent_p1=0.0, tangent_p2=0.0; // Brown-Conrady decentering/tangential coefficients (Issue #7), 0=off
     double defocus_radius_px=0.0; // uniform geometric defocus (pillbox bokeh disk) radius in px, 0=off; no depth -> not real DoF
+    int bokeh_blades=0; double bokeh_rotation_deg=0.0; // aperture polygon blades for geometric bokeh (0/<3 = circular), orientation in degrees
     bool diffraction_report=false; // Issue #2: FFT circular-aperture Airy diffraction report
     bool spike_report=false; // Issue #2: polygonal aperture diffraction spikes / Starburst report
     bool glare_report=false; // Issue #9: veiling-glare wide-component + black-target metric report
@@ -1249,7 +1290,7 @@ int main(int argc, char** argv) {
             else throw std::runtime_error("--psf must be none, diffract or gaussian");
             continue;
         }
-        if (!std::strcmp(argv[i],"--f-number") || !std::strcmp(argv[i],"--pixel-pitch-um") || !std::strcmp(argv[i],"--psf-sigma-px") || !std::strcmp(argv[i],"--ca") || !std::strcmp(argv[i],"--vignetting") || !std::strcmp(argv[i],"--distortion") || !std::strcmp(argv[i],"--tangent-p1") || !std::strcmp(argv[i],"--tangent-p2") || !std::strcmp(argv[i],"--defocus-blur")) {
+        if (!std::strcmp(argv[i],"--f-number") || !std::strcmp(argv[i],"--pixel-pitch-um") || !std::strcmp(argv[i],"--psf-sigma-px") || !std::strcmp(argv[i],"--ca") || !std::strcmp(argv[i],"--vignetting") || !std::strcmp(argv[i],"--distortion") || !std::strcmp(argv[i],"--tangent-p1") || !std::strcmp(argv[i],"--tangent-p2") || !std::strcmp(argv[i],"--defocus-blur") || !std::strcmp(argv[i],"--bokeh-blades") || !std::strcmp(argv[i],"--bokeh-rotation")) {
             const char* flag=argv[i];
             if (i+1>=argc) throw std::runtime_error("missing optics value");
             double v=std::atof(argv[++i]);
@@ -1261,6 +1302,8 @@ int main(int argc, char** argv) {
             else if (!std::strcmp(flag,"--tangent-p1")) tangent_p1=v;
             else if (!std::strcmp(flag,"--tangent-p2")) tangent_p2=v;
             else if (!std::strcmp(flag,"--defocus-blur")) defocus_radius_px=v;
+            else if (!std::strcmp(flag,"--bokeh-blades")) bokeh_blades=(int)v;
+            else if (!std::strcmp(flag,"--bokeh-rotation")) bokeh_rotation_deg=v;
             else psf_sigma_px=v;
             continue;
         }
@@ -1870,6 +1913,22 @@ int main(int argc, char** argv) {
             ee.ring_bin,ee.ee_ring,ee.ee50_bin,ee.flux_rel,(int)ee.ok);
         sensor_ok = sensor_ok && ee.ok;
         std::printf("ee_ok=%d\n",(int)ee.ok);
+        // Aperture-shaped polygonal bokeh kernel (OPTICS_RESEARCH bokeh): hexagon preserves a
+        // constant field and interior-delta total flux; sides<3 delegates to the circular disk.
+        bool bokeh_ok=true; double bdev=0.0,bsum=0.0,bmx=0.0;
+        {
+            const int W=32,HH=32;
+            std::vector<double> con((size_t)W*HH,0.4);
+            defocus_polygon_blur(con,W,HH,2.0,6,0.0);
+            for(double v:con) bdev=std::max(bdev,std::abs(v-0.4));
+            std::vector<double> dl((size_t)W*HH,0.0); dl[(size_t)16*W+16]=1.0;
+            defocus_polygon_blur(dl,W,HH,2.0,6,0.0);
+            for(double v:dl){bsum+=v; bmx=std::max(bmx,v);}
+            bokeh_ok = bdev<1e-12 && std::abs(bsum-1.0)<1e-9 && bmx<1.0;
+            std::printf("bokeh hex6 r2 cdev=%.1e sum=%.4f mx=%.3f bokeh_ok=%d\n",bdev,bsum,bmx,(int)bokeh_ok);
+        }
+        sensor_ok = sensor_ok && bokeh_ok;
+        std::printf("bokeh_ok=%d\n",(int)bokeh_ok);
         return (worst<.001 && periodic<1e-10 && constant<1e-10 && filtered<1e-10 && filtered_ref<1e-5 && sensor_ok)?0:1;
     }
     if (bench) {
@@ -2166,7 +2225,7 @@ int main(int argc, char** argv) {
         // Uniform geometric defocus (pillbox bokeh disk) on the same pre-CFA linear buffer,
         // after the PSF and before vignetting/distortion; radius in px, off by default. Uniform
         // only: without a per-pixel depth map this is NOT depth-dependent DoF/bokeh.
-        if (defocus_radius_px>0.0) apply_defocus_disk(opt,width,h,defocus_radius_px);
+        if (defocus_radius_px>0.0) apply_defocus_disk(opt,width,h,defocus_radius_px,bokeh_blades,bokeh_rotation_deg*std::acos(-1.0)/180.0);
         // Natural lens vignetting (cos^4 field falloff) on the linear optical image, after
         // CA/PSF and before the row PWM factor m(y) and CFA/sensor; off (0) by default.
         if (vignetting_deg>0.0) apply_vignetting(opt,width,h,vignetting_deg);
