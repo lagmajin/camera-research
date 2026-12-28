@@ -2324,6 +2324,69 @@ int main(int argc, char** argv) {
         }
         sensor_ok = sensor_ok && neural_ok;
         std::printf("neural_ok=%d\n",(int)neural_ok);
+        // ===== Neuralization Phase 2: patch-based surrogate for a SPATIAL lens effect =====
+        // Coordinate ELM (Phase 1) cannot learn neighborhood-dependent blur; feed a local input
+        // patch to a random-tanh-feature patch-MLP (ELM extension) + ridge readout. Teacher is the
+        // production uniform geometric defocus disk on deterministic random images. Interior pixels
+        // (margin = kernel radius) avoid edge replicate, so the map is an exact space-invariant conv.
+        bool neural2_ok=true; double n2_tr=0,n2_te=0,n2_base=0; int n2_P=0,n2_H=0,n2_K=0;
+        {
+            const int W=32,HH=32,R=2,K=(2*R+1)*(2*R+1),H=64;
+            const int P=H+1; n2_P=P; n2_H=H; n2_K=K;
+            std::uniform_real_distribution<double> WU(-1.0,1.0);
+            auto make_img=[&](unsigned seed){ std::mt19937 g(seed); std::uniform_real_distribution<double> d(0.0,1.0);
+                std::vector<double> im((size_t)W*HH); for(double&x:im) x=d(g); return im; };
+            std::vector<double> A=make_img(101), B=make_img(202);
+            std::vector<double> tA=A, tB=B;
+            defocus_disk_blur(tA,W,HH,(double)R);
+            defocus_disk_blur(tB,W,HH,(double)R);
+            std::mt19937 r2(20261228u);
+            std::vector<double> W1((size_t)H*K), bh(H);
+            for(double&x:W1) x=WU(r2); for(double&x:bh) x=WU(r2);
+            auto feat=[&](const double* patch,double* phi){
+                for(int j=0;j<H;++j){ double s=bh[j]; const double* w=&W1[(size_t)j*K];
+                    for(int k=0;k<K;++k) s+=w[k]*patch[k]; phi[j]=std::tanh(s); }
+                phi[H]=1.0; };
+            int y0=R,y1=HH-1-R,x0=R,x1=W-1-R;
+            int ntr=(y1-y0+1)*(x1-x0+1);
+            std::vector<double> Phi((size_t)ntr*P), y(ntr); double patch[25]; double phi[80];
+            int row=0; double ysum=0.0;
+            for(int yy=y0;yy<=y1;++yy) for(int xx=x0;xx<=x1;++xx){
+                int kk=0; for(int dy=-R;dy<=R;++dy) for(int dx=-R;dx<=R;++dx)
+                    patch[kk++]=A[(size_t)(yy+dy)*W+(xx+dx)];
+                feat(patch,phi);
+                for(int j=0;j<P;++j) Phi[(size_t)row*P+j]=phi[j];
+                y[row]=tA[(size_t)yy*W+xx]; ysum+=y[row]; ++row; }
+            int S=row; double ymean=ysum/std::max(S,1);
+            std::vector<double> G((size_t)P*P,0.0), rhs(P,0.0);
+            for(int t=0;t<S;++t){ const double* ph=&Phi[(size_t)t*P]; double yt=y[t];
+                for(int i=0;i<P;++i){ rhs[i]+=ph[i]*yt; for(int j=0;j<P;++j) G[(size_t)i*P+j]+=ph[i]*ph[j]; } }
+            for(int i=0;i<P;++i) G[(size_t)i*P+i]+=1e-3;
+            std::vector<double> M((size_t)P*(P+1),0.0);
+            for(int i=0;i<P;++i){ for(int j=0;j<P;++j) M[(size_t)i*(P+1)+j]=G[(size_t)i*P+j]; M[(size_t)i*(P+1)+P]=rhs[i]; }
+            for(int col=0;col<P && neural2_ok;++col){
+                int piv=col; for(int r=col+1;r<P;++r) if(std::abs(M[(size_t)r*(P+1)+col])>std::abs(M[(size_t)piv*(P+1)+col])) piv=r;
+                for(int j=col;j<=P;++j) std::swap(M[(size_t)col*(P+1)+j],M[(size_t)piv*(P+1)+j]);
+                double d=M[(size_t)col*(P+1)+col]; if(std::abs(d)<1e-15){ neural2_ok=false; break; }
+                for(int r=col+1;r<P;++r){ double f=M[(size_t)r*(P+1)+col]/d; for(int j=col;j<=P;++j) M[(size_t)r*(P+1)+j]-=f*M[(size_t)col*(P+1)+j]; } }
+            std::vector<double> W2(P,0.0);
+            if(neural2_ok){ for(int i=P-1;i>=0;--i){ double s=M[(size_t)i*(P+1)+P]; for(int j=i+1;j<P;++j) s-=M[(size_t)i*(P+1)+j]*W2[j]; W2[i]=s/M[(size_t)i*(P+1)+i]; } }
+            double str=0.0; for(int t=0;t<S;++t){ const double* ph=&Phi[(size_t)t*P]; double pr=0.0; for(int j=0;j<P;++j) pr+=ph[j]*W2[j]; double e=y[t]-pr; str+=e*e; }
+            n2_tr=std::sqrt(str/std::max(S,1));
+            double ste=0.0,sb=0.0; int te=0;
+            for(int yy=y0;yy<=y1;++yy) for(int xx=x0;xx<=x1;++xx){
+                int kk=0; for(int dy=-R;dy<=R;++dy) for(int dx=-R;dx<=R;++dx)
+                    patch[kk++]=B[(size_t)(yy+dy)*W+(xx+dx)];
+                feat(patch,phi); double pr=0.0; for(int j=0;j<P;++j) pr+=phi[j]*W2[j];
+                double yt=tB[(size_t)yy*W+xx]; double e=yt-pr, eb=yt-ymean; ste+=e*e; sb+=eb*eb; ++te; }
+            double ter=std::sqrt(ste/std::max(te,1)), base=std::sqrt(sb/std::max(te,1));
+            n2_te=ter; n2_base=base;
+            neural2_ok = neural2_ok && std::isfinite(ter) && std::isfinite(n2_tr) && n2_tr<base && ter<base;
+            std::printf("neural2 defocus patch-ELM K=%d H=%d readout=%d trainRMSE=%.4f testRMSE=%.4f meanBase=%.4f neural2_ok=%d\n",
+                K,H,P,n2_tr,ter,base,(int)neural2_ok);
+        }
+        sensor_ok = sensor_ok && neural2_ok;
+        std::printf("neural2_ok=%d\n",(int)neural2_ok);
         return (worst<.001 && periodic<1e-10 && constant<1e-10 && filtered<1e-10 && filtered_ref<1e-5 && sensor_ok)?0:1;
     }
     if (bench) {

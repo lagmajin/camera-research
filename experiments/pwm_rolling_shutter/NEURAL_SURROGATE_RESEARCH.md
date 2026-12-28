@@ -51,3 +51,18 @@
 - Phase 1 コード/テスト/README: コミット `f65e266`（`apply_bloom` の後に neural vig ブロック、`neural_ok`）。
 - 教師に使った生産効果: `apply_vignetting`（natural cos⁴、vignetting 節）、`defocus_disk_blur`/`defocus_polygon_blur`/`apply_defocus_disk`（bokeh/DoF 節）、`veiling_glare_mix`（#9 glare 節）、`warp_distortion_plane`/`apply_distortion`/`estimate_k1_ls`/`distort_forward_radius`（#7 歪み/逆較正）。
 - 研究マップ: `OPTICS_RESEARCH.md`、PSF/低ランク・実測データ計画: `PSF_LOW_RANK_RESEARCH.md`。
+
+## Phase 2 結果: 空間効果（defocus disk）をパッチ入力 patch-MLP で学習
+
+Phase 1 の座標 ELM は `(x,y)` だけでは近傍依存ブラーを学べない。第2段では入力を**ローカル近傍パッチ**（5×5=25）にしたランダム tanh 特徴 patch-MLP（ELM 拡張、固定隠れ H=64＋ridge 読出し 65、from-scratch CPU、専用 seed `20261228`・本番 RNG 非消費）を、生産 `defocus_disk_blur`（半径 R=2・13-tap 円形 disk）教師に適用した。決定論的乱数画像 A/B を用意し、A の縁 R 画素を除く内部画素（端 replicate を避け、空間不変畳み込みを厳密に）で「鮮鋭パッチ→ブラー後中心」を学習、別画像 B の内部画素で held-out 評価した（`--test` の `neural2 ... neural2_ok=1`）。
+
+測定（32² 画像・R=2・内部 28²=784 サンプル、速度は非主張）:
+
+| 指標 | 値 |
+|---|---|
+| 学習 RMSE | 0.0306 |
+| held-out test RMSE（別乱数画像 B） | **0.0315** |
+| 平均予測 baseline RMSE | 0.0749（≈2.4× 改善） |
+| 読出し学習パラメータ / 固定隠れ・入力定数 | 65 / 64 + 64×25 |
+
+**所見（正直）**: 近傍パッチ入力により座標 ELM では表現できなかった空間ブラーを学習し、別の乱数画像にも汎化した。ただし一様・空間不変な小カーネル defocus は本質的に線形畳み込みなので、非線形 tanh ランダム特徴＋読出しは近似的で RMSE ~0.03。raw パッチへの線形 ridge 読出し（単層線形 NN / システム同定）なら disk PSF をほぼ厳密に復元できるが、それは非線形 patch-MLP/CNN テンプレートが本領を持つ空間変化・非線形な bokeh・多バウンス glare・MC DoF では過剰/非効率である。明示カーネルは小さく exact・高速で、Phase 1 同様に単純/小さい効果では神経化の速度優位は期待薄。サロゲート速度の仮説的優位域は大カーネル bokeh・FFT PSF 畳み込み・モンテカルロ/分布レイ DoF・多バウンス glare などフル計算が高価な教師で、深度/レンズ/散乱データまたは大きめの patch/CNN 学習ワークストリーム（Phase 2 の3分岐）が要る。再現は `camera_pwm.exe --test`（`neural2 defocus ... neural2_ok=1`）。
