@@ -368,6 +368,32 @@ void apply_distortion(std::vector<std::array<double,3>>& rgb, int w, int h, doub
     }
     rgb.swap(out);
 }
+// Brown-Conrady radial distortion INVERSE calibration (Issue #7 research / new approach).
+// The backward warp maps a distorted output radius rd to the ideal source radius
+//   ru = rd / (1 + k1 (rd/R)^2).
+// Given ideal<->distorted point correspondences, rearrange to the linear model
+//   rd - ru = k1 * (ru rd^2 / R^2)
+// and LS-fit k1 through the origin. The forward radius branch (ideal ru -> distorted rd) is the
+// stable small root of (ru k1/R^2) rd^2 - rd + ru = 0: rd = 2 ru / (1 + sqrt(1 - 4 k1 (ru/R)^2)).
+// NOTE: exact-model synthetic round-trip only; a real lens needs measured correspondences, noise/
+// outlier handling and the tangential p1/p2 terms. This recovers the warp's own k1 convention; it
+// does not resolve the barrel/pincushion sign naming (see the distortion README caveat).
+static double distort_forward_radius(double ru,double k1,double R){
+    if(R<=0.0 || ru==0.0) return ru;
+    double disc=1.0-4.0*k1*(ru/R)*(ru/R); // discriminant 1 - 4 k1 ru^2/R^2
+    if(disc<0.0) disc=0.0;                 // clamp the out-of-valid-range large-distortion branch
+    return 2.0*ru/(1.0+std::sqrt(disc));    // stable small root; -> ru as k1 -> 0
+}
+static double estimate_k1_ls(const double* ru,const double* rd,int n,double R){
+    double num=0.0,den=0.0;
+    if(R<=0.0) return 0.0;
+    for(int i=0;i<n;++i){
+        double x=ru[i]*rd[i]*rd[i]/(R*R); // ru rd^2 / R^2
+        double y=rd[i]-ru[i];
+        num+=x*y; den+=x*x;
+    }
+    return den>0.0 ? num/den : 0.0;
+}
 // ---- Low-rank PSF bank compression research core (Issue #3) ----
 // Synthetic, deterministic PSF bank + pure C++17 Jacobi SVD and compression metrics. This is
 // the data-independent numerical core specified in PSF_LOW_RANK_RESEARCH.md: it does NOT load
@@ -2054,6 +2080,32 @@ int main(int argc, char** argv) {
         }
         sensor_ok = sensor_ok && fuzz_ok;
         std::printf("fuzz_ok=%d\n",(int)fuzz_ok);
+        // Inverse Brown-Conrady calibration round-trip (Issue #7, inverse approach): generate
+        // ideal->distorted radii with known k1 via the exact forward branch, then LS-estimate k1
+        // from the (ru,rd) correspondences. Exact-model synthetic only; no RNG.
+        bool calib_ok=true; double calib_err=0.0; double rec[4]={0,0,0,0}; int ci=0;
+        {
+            const double R=std::sqrt(32.0*32.0+32.0*32.0); // 65x65 grid, centre 32 (matches warp r_corner)
+            const double ks[4]={0.30,-0.30,0.05,-0.05};
+            const double us[5]={8.0,12.0,16.0,20.0,24.0};
+            for(double kt: ks){
+                double ru[5],rd[5]; int n=0;
+                for(double u: us){
+                    double disc=1.0-4.0*kt*(u/R)*(u/R);
+                    if(disc<0.0) continue; // skip out-of-valid-range correspondences
+                    ru[n]=u; rd[n]=distort_forward_radius(u,kt,R); ++n;
+                }
+                double ke=estimate_k1_ls(ru,rd,n,R);
+                if(ci<4) rec[ci]=ke;
+                ++ci;
+                calib_err=std::max(calib_err,std::abs(ke-kt));
+            }
+            calib_ok = calib_err<1e-8 && ci==4;
+            std::printf("calib k1 rec +0.30->%.4f -0.30->%.4f +0.05->%.4f -0.05->%.4f maxerr=%.2g calib_ok=%d\n",
+                rec[0],rec[1],rec[2],rec[3],calib_err,(int)calib_ok);
+        }
+        sensor_ok = sensor_ok && calib_ok;
+        std::printf("calib_ok=%d\n",(int)calib_ok);
         return (worst<.001 && periodic<1e-10 && constant<1e-10 && filtered<1e-10 && filtered_ref<1e-5 && sensor_ok)?0:1;
     }
     if (bench) {
