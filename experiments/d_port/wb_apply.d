@@ -85,6 +85,30 @@ unittest {
     assert(nearAbs(one[2], 500.0, 1e-12));
 }
 
+// WB failure spread metric (evaluate_wb_methods / spread_pct_of pwm.cpp ~230-234):
+// 100*(max-min)/mean across the 3 channels; mean<=0 (e.g. all zero) -> 0.
+double spreadPctOf(const double[] v) {
+    if (v.length == 0) return 0.0;
+    double mx = v[0], mn = v[0], sum = 0.0;
+    foreach (x; v) {
+        if (x > mx) mx = x;
+        if (x < mn) mn = x;
+        sum += x;
+    }
+    double mean = sum / cast(double)v.length;
+    return mean > 0.0 ? 100.0 * (mx - mn) / mean : 0.0;
+}
+
+unittest {
+    assert(nearAbs(spreadPctOf([0.5, 0.5, 0.5]), 0.0, 1e-12));
+    // [2000,1000,500]: mean 3500/3, spread 100*1500/(3500/3) = 900/7 ~128.5714.
+    assert(nearAbs(spreadPctOf([2000.0, 1000.0, 500.0]), 900.0 / 7.0, 1e-3));
+    // Degenerate all-zero mean -> 0 (C++ mean>0 guard), no div-by-zero.
+    assert(nearAbs(spreadPctOf([0.0, 0.0, 0.0]), 0.0, 1e-15));
+    // Larger channel spread -> larger metric (monotonic sanity).
+    assert(spreadPctOf([2.0, 1.0, 1.0]) > spreadPctOf([1.1, 1.0, 0.9]));
+}
+
 void main() {
     writeln("wb_apply D unittests OK (gray-world auto gains + apply_wb [0,max_dn] clamp, dem_ok tail)");
 }
