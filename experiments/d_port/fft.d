@@ -105,6 +105,75 @@ unittest {
     }
 }
 
+// Separable 2D radix-2 FFT built from fft1d (rows then columns), mirroring
+// fft2() pwm.cpp ~612-626. n power of two; a is n*n row-major Complex slice,
+// DC at bin 0, unnormalized. Reuses one n-length scratch buffer.
+Complex!double[] fft2d(Complex!double[] a, int n) {
+    Complex!double[] buf = new Complex!double[n];
+    for (int y = 0; y < n; ++y) {
+        foreach (x; 0 .. n) buf[x] = a[y * n + x];
+        fft1d(buf);
+        foreach (x; 0 .. n) a[y * n + x] = buf[x];
+    }
+    for (int x = 0; x < n; ++x) { // columns: gather -> 1D FFT -> scatter
+        foreach (y; 0 .. n) buf[y] = a[y * n + x];
+        fft1d(buf);
+        foreach (y; 0 .. n) a[y * n + x] = buf[y];
+    }
+    return a;
+}
+
+unittest {
+    double pi2 = acos(-1.0);
+    enum int N = 4;
+
+    // 2D impulse delta[0,0] -> every N*N bin = 1 (re=1, im=0).
+    Complex!double[] d0 = new Complex!double[N * N];
+    foreach (i; 0 .. N * N) d0[i] = complex(0.0, 0.0);
+    d0[0] = complex(1.0, 0.0);
+    fft2d(d0, N);
+    foreach (k; 0 .. N * N) {
+        assert(nearAbs(d0[k].re, 1.0, 1e-9));
+        assert(nearAbs(d0[k].im, 0.0, 1e-9));
+    }
+
+    // 2D constant ones -> DC bin (0,0)=N^2, all other bins ~0.
+    Complex!double[] c1 = new Complex!double[N * N];
+    foreach (i; 0 .. N * N) c1[i] = complex(1.0, 0.0);
+    fft2d(c1, N);
+    assert(nearAbs(c1[0].re, cast(double)(N * N), 1e-9));
+    assert(nearAbs(c1[0].im, 0.0, 1e-9));
+    for (int k = 1; k < N * N; ++k) {
+        assert(nearAbs(c1[k].re, 0.0, 1e-9));
+        assert(nearAbs(c1[k].im, 0.0, 1e-9));
+    }
+
+    // Naive O(N^4) 2D DFT cross-check on a fixed mixed real 4x4 matrix.
+    double[N * N] m = [ 1.0, -2.0,  0.5,  3.0,
+                       -1.5,  2.0,  0.0,  0.75,
+                        0.25,-3.0,  1.0,  2.0,
+                        0.0, -0.5,  1.5, -1.0 ];
+    Complex!double[] a = new Complex!double[N * N];
+    foreach (i; 0 .. N * N) a[i] = complex(m[i], 0.0);
+    fft2d(a, N);
+    for (int ky = 0; ky < N; ++ky) {
+        for (int kx = 0; kx < N; ++kx) {
+            double Xre = 0.0, Xim = 0.0;
+            for (int y = 0; y < N; ++y) {
+                for (int x = 0; x < N; ++x) {
+                    double th = 2.0 * pi2 *
+                        (cast(double)kx * x + cast(double)ky * y) / cast(double)N;
+                    double v = m[y * N + x];
+                    Xre += v * cos(th);
+                    Xim -= v * sin(th); // e^{-i th} = cos th - i sin th
+                }
+            }
+            assert(nearAbs(a[ky * N + kx].re, Xre, 1e-9));
+            assert(nearAbs(a[ky * N + kx].im, Xim, 1e-9));
+        }
+    }
+}
+
 void main() {
-    writeln("fft D unittests OK (radix-2 FFT: impulse, constant, naive-DFT N=8 cross-check)");
+    writeln("fft/fft2d D unittests OK (1D radix-2 + separable 2D FFT, impulse/constant/naive-DFT cross-checks)");
 }
