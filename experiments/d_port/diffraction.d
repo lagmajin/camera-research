@@ -2,7 +2,8 @@
 // from experiments/pwm_rolling_shutter/pwm.cpp (Airy-core Gaussian sigma, Airy
 // diameter, incoherent diffraction cutoff, cy/mm<->cy/px, and the circular-
 // aperture OTF/MTF closed form). Companion to coc_bridge/optics_math/wave_math/
-// vignetting; NOT a full pwm.cpp port (no FFT, PSF image, or MTF50 root find).
+// vignetting; NOT a full pwm.cpp port (no FFT or PSF image; the MTF50 bisection
+// root diffraction_mtf50_x is included).
 //
 // Phobos-only (std.math/std.stdio). Numeric anchors mirror the C++ optics_ok /
 // --mtf-report / --otf-report measured values. Verified with DMD64 v2.114.0:
@@ -86,6 +87,27 @@ unittest {
         assert(m <= prev + 1e-12);
         prev = m;
     }
+}
+
+// Normalized frequency x50 where MTF=0.5 by bisection (C++ diffraction_mtf50_x
+// ~1157-1165). MTF is monotone decreasing on [0,1], MTF(0)=1>0.5, MTF(1)=0<0.5.
+double diffractionMtf50X() {
+    double lo = 0.0, hi = 1.0;
+    for (int it = 0; it < 60; ++it) {
+        double mid = (lo + hi) * 0.5;
+        if (diffractionMtfNorm(mid) > 0.5) lo = mid;
+        else hi = mid;
+    }
+    return (lo + hi) * 0.5;
+}
+
+unittest {
+    double x50 = diffractionMtf50X();
+    // Half-power point: MTF(x50) ~= 0.5 to bisection precision.
+    assert(nearAbs(diffractionMtfNorm(x50), 0.5, 1e-9));
+    // Bracketed by the verified anchors: MTF(0.4)=0.5046>0.5, MTF(0.4062)=0.4974<0.5.
+    assert(x50 > 0.4 && x50 < 0.4062);
+    assert(nearAbs(x50, 0.404, 2e-3));
 }
 
 void main() {
