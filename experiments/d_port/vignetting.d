@@ -3,8 +3,9 @@
 // Companion to coc_bridge.d / optics_math.d / wave_math.d; NOT a full pwm.cpp port.
 //
 // The C++ multiplies an achromatic pre-CFA RGB buffer by the per-pixel scalar
-// gain; the channel loop is an image-path detail, so this pure module ports the
-// gain field only. Phobos-only (std.math/std.stdio). Mirrors the C++ vig_ok
+// gain. This module ports both the scalar gain field vignettingFactor and the
+// interleaved-RGB image operator vignettingApplyRgb (apply_vignetting).
+// Phobos-only (std.math/std.stdio). Mirrors the C++ vig_ok
 // anchors: exact centre gain 1, diagonal-corner gain cos^4(30deg)=0.5625,
 // monotonic non-increasing outward, and corner_angle<=0 is identity/off.
 // Verified with DMD64 v2.114.0:
@@ -66,6 +67,69 @@ unittest {
     assert(vignettingFactor(0, 0, W, H, 0.0) == 1.0);
     assert(vignettingFactor(0, 0, W, H, -5.0) == 1.0);
     assert(vignettingFactor(CX, CY, W, H, 0.0) == 1.0);
+}
+
+// Interleaved-RGB image operator for apply_vignetting (pwm.cpp ~1174-1190):
+// the achromatic pre-CFA lens-shading multiply the field-only port note above
+// deferred. Row-major RGBRGB... length 3*w*h; computes the same cos^4 chief-ray
+// field inline and scales all three channels by it. angle<=0 / empty / bad
+// geometry is an identity no-op via the C++ early returns.
+void vignettingApplyRgb(double[] rgb, int w, int h, double cornerAngleDeg) {
+    if (cornerAngleDeg <= 0.0 || rgb.length == 0 || w <= 0 || h <= 0) return;
+    double thCorner = cornerAngleDeg * VIG_PI / 180.0;
+    if (thCorner <= 0.0) return;
+    double cx = (w - 1) * 0.5, cy = (h - 1) * 0.5;
+    double rCorner = sqrt(cx * cx + cy * cy);
+    if (rCorner <= 0.0) return;
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            double dx = x - cx, dy = y - cy, r = sqrt(dx * dx + dy * dy);
+            double th = thCorner * (r / rCorner);
+            double c = cos(th);
+            if (c < 0.0) c = 0.0; // valid for normal/rectilinear range th < ~90 deg
+            double f = c * c * c * c; // cos^4
+            size_t base = 3 * (cast(size_t)y * w + x);
+            rgb[base + 0] *= f;
+            rgb[base + 1] *= f;
+            rgb[base + 2] *= f;
+        }
+    }
+}
+
+unittest {
+    enum int W = 65, H = 65, CX = 32, CY = 32;
+
+    // Fully assigned interleaved RGB (distinct channels -> catches broadcast bugs).
+    double[] rgb = new double[3 * W * H];
+    foreach (i; 0 .. W * H) {
+        rgb[3 * i + 0] = 0.9;
+        rgb[3 * i + 1] = 0.8;
+        rgb[3 * i + 2] = 0.7;
+    }
+    vignettingApplyRgb(rgb, W, H, 30.0);
+
+    // Image centre f=1 -> all channels unchanged.
+    size_t ctr = 3 * (CY * W + CX);
+    assert(nearAbs(rgb[ctr + 0], 0.9, 1e-12));
+    assert(nearAbs(rgb[ctr + 1], 0.8, 1e-12));
+    assert(nearAbs(rgb[ctr + 2], 0.7, 1e-12));
+
+    // Diagonal corner f=cos^4(30)=0.5625, achromatic across R/G/B.
+    size_t cor = 3 * (0 * W + 0);
+    assert(nearAbs(rgb[cor + 0], 0.9 * 0.5625, 1e-9));
+    assert(nearAbs(rgb[cor + 1], 0.8 * 0.5625, 1e-9));
+    assert(nearAbs(rgb[cor + 2], 0.7 * 0.5625, 1e-9));
+
+    // angle<=0 early return leaves the buffer bit-identical.
+    double[] z = new double[3 * W * H];
+    foreach (i; 0 .. W * H) {
+        z[3 * i + 0] = 0.9;
+        z[3 * i + 1] = 0.8;
+        z[3 * i + 2] = 0.7;
+    }
+    double[] z0 = z.dup;
+    vignettingApplyRgb(z, W, H, 0.0);
+    foreach (i; 0 .. z.length) assert(z[i] == z0[i]);
 }
 
 void main() {
