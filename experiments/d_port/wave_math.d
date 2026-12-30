@@ -65,6 +65,31 @@ unittest {
     assert(nearAbs(EE, 0.8378, 1e-3));      // FFT empirical EE_ring was 0.8388
 }
 
+// Independent special-value + three-term recurrence cross-checks for the
+// general-order besselJn series (exercises the n>=2 factorial/power path that
+// the Airy-EE-only test above does not).
+unittest {
+    // Known series/tabulated values at x=1.
+    assert(nearAbs(besselJn(0, 1.0), 0.7651976866, 1e-9));
+    assert(nearAbs(besselJn(1, 1.0), 0.4400505857, 1e-9));
+    assert(nearAbs(besselJn(2, 1.0), 0.1149034849, 1e-9));
+
+    // J0 first positive zero at 2.4048255577 -> J0 ~ 0.
+    assert(abs(besselJn(0, 2.4048255577)) < 1e-4);
+
+    // Bessel recurrence J_{n+1}(x) = (2n/x) J_n(x) - J_{n-1}(x), checked with
+    // independently computed orders at two x values.
+    double[2] xs = [2.0, 3.5];
+    foreach (x; xs) {
+        double j0 = besselJn(0, x);
+        double j1 = besselJn(1, x);
+        double j2 = besselJn(2, x);
+        double j3 = besselJn(3, x);
+        assert(nearAbs(j2, (2.0 / x) * j1 - j0, 1e-8));        // n=1
+        assert(nearAbs(j3, (4.0 / x) * j2 - j1, 1e-8));        // n=2
+    }
+}
+
 void main() {
     double x0 = 3.8317059702;
     writeln("J0=", besselJn(0, x0), " J1=", besselJn(1, x0),
